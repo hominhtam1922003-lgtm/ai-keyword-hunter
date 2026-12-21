@@ -437,7 +437,8 @@ def extract_key_entities(text: str) -> set[str]:
         if not re.fullmatch(r"20\d{2}", code):
             entities.add(f"id:{code.lower()}")
     for nu in _NUM_UNIT_RE.findall(norm):
-        entities.add(f"nu:{re.sub(r'\\s+', '', nu.lower())}")
+        nu_compact = re.sub(r"\s+", "", nu.lower())
+        entities.add(f"nu:{nu_compact}")
     entities.update(extract_math_skeletons(text))
     return entities
 
