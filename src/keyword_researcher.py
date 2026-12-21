@@ -210,23 +210,25 @@ def infer_subject_from_text(text: str) -> str:
 
 
 class AdaptiveSearchCooldown:
-    """Bumps delay to 8-15s when DDGS returns 0 URLs twice in a row (anti-throttle guard)."""
+    """Fast 0.35s base pacing; bumps delay to 6-12s only when DDGS returns 0 URLs twice in a row."""
 
-    def __init__(self, base_delay: float = 1.5, min_cooldown: float = 8.0, max_cooldown: float = 15.0) -> None:
+    def __init__(self, base_delay: float = 0.35, min_cooldown: float = 6.0, max_cooldown: float = 12.0) -> None:
         self.base_delay = float(base_delay)
         self.min_cooldown = float(min_cooldown)
         self.max_cooldown = float(max_cooldown)
         self.consecutive_zeros = 0
+        self._lock = threading.Lock()
 
     def record_result(self, result_count: int) -> float:
         """Record search yield and return recommended sleep seconds before next query."""
-        if result_count <= 0:
-            self.consecutive_zeros += 1
-            if self.consecutive_zeros >= 2:
-                return round(random.uniform(self.min_cooldown, self.max_cooldown), 2)
+        with self._lock:
+            if result_count <= 0:
+                self.consecutive_zeros += 1
+                if self.consecutive_zeros >= 2:
+                    return round(random.uniform(self.min_cooldown, self.max_cooldown), 2)
+                return self.base_delay
+            self.consecutive_zeros = 0
             return self.base_delay
-        self.consecutive_zeros = 0
-        return self.base_delay
 
     def wait_if_needed(self, result_count: int, stop_event: threading.Event | None = None) -> float:
         delay = self.record_result(result_count)

@@ -646,8 +646,9 @@ def _handle_worker_request(req: dict[str, Any]) -> dict[str, Any]:
         final_url, content_type, raw_bytes, status_code, resp_hdrs = safe_http_get(
             url,
             max_bytes=max_bytes,
-            timeout=20,
-            max_redirects=5,
+            timeout=12,
+            total_timeout=18.0,
+            max_redirects=4,
             strict_pinning=strict_pinning,
             headers=extra_headers or None,
         )
@@ -705,28 +706,19 @@ def persistent_worker_loop(cmd_queue: Any, evt_queue: Any, ipc_dir_str: str) -> 
             break
 
 
-class ExtractorPool:
-    """Single reusable subprocess extractor with job_uuid IPC and 0.25s liveness/stop polling."""
+class _WorkerSlot:
+    """One persistent extraction subprocess slot."""
 
-    def __init__(
-        self,
-        ipc_dir: Path | str = IPC_DIR,
-        task_timeout: int = TASK_TIMEOUT_SECONDS,
-        poll_interval: float = IPC_POLL_SECONDS,
-    ) -> None:
-        self.ipc_dir = Path(ipc_dir)
-        self.ipc_dir.mkdir(parents=True, exist_ok=True)
-        self.task_timeout = int(task_timeout)
-        self.poll_interval = float(poll_interval)
-        self._ctx = multiprocessing.get_context("spawn")
-        self._lock = threading.Lock()
+    def __init__(self, ctx: Any, ipc_dir: Path, poll_interval: float) -> None:
+        self._ctx = ctx
+        self.ipc_dir = ipc_dir
+        self.poll_interval = poll_interval
         self._proc: Any = None
         self._cmd_q: Any = None
         self._evt_q: Any = None
-        self._closed = False
 
-    def _start_worker(self) -> None:
-        self._stop_worker()
+    def start(self) -> None:
+        self.stop()
         self._cmd_q = self._ctx.Queue()
         self._evt_q = self._ctx.Queue()
         self._proc = self._ctx.Process(
@@ -736,20 +728,20 @@ class ExtractorPool:
         )
         self._proc.start()
 
-    def _stop_worker(self) -> None:
+    def stop(self) -> None:
         proc, cmd_q, evt_q = self._proc, self._cmd_q, self._evt_q
         self._proc = self._cmd_q = self._evt_q = None
         if proc is not None:
             try:
                 if cmd_q is not None and proc.is_alive():
                     cmd_q.put(None)
-                proc.join(timeout=2.0)
+                proc.join(timeout=1.5)
             except Exception:
                 pass
             if proc.is_alive():
                 try:
                     proc.terminate()
-                    proc.join(timeout=2.0)
+                    proc.join(timeout=1.5)
                 except Exception:
                     pass
             if proc.is_alive():
@@ -766,9 +758,93 @@ class ExtractorPool:
                 except Exception:
                     pass
 
-    def _ensure_alive(self) -> None:
+    def ensure_alive(self) -> None:
         if self._proc is None or not self._proc.is_alive():
-            self._start_worker()
+            self.start()
+
+    def dispatch(
+        self,
+        payload: dict[str, Any],
+        wait_s: float,
+        stop_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        self.ensure_alive()
+        job_uuid = uuid.uuid4().hex
+        payload = dict(payload)
+        payload["job_uuid"] = job_uuid
+        req_path = self.ipc_dir / f"req_{job_uuid}.json"
+        resp_path = self.ipc_dir / f"resp_{job_uuid}.json"
+        atomic_write_json(req_path, payload, indent=0)
+        deadline = time.monotonic() + wait_s
+
+        try:
+            self._cmd_q.put({"job_uuid": job_uuid, "req_path": str(req_path)})
+            while True:
+                if stop_event is not None and stop_event.is_set():
+                    self.start()
+                    return {"ok": False, "error_kind": "stopped", "error": "Stopped by stop_event"}
+                if self._proc is None or not self._proc.is_alive():
+                    self.start()
+                    return {"ok": False, "error_kind": "worker_died", "error": "Worker exited unexpectedly; restarted"}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    self.start()
+                    return {"ok": False, "error_kind": "timeout", "error": f"Extraction timed out after {wait_s}s; worker restarted"}
+                try:
+                    evt = self._evt_q.get(timeout=min(self.poll_interval, remaining))
+                except queue.Empty:
+                    continue
+                if evt.get("job_uuid") != job_uuid:
+                    stale_p = Path(evt.get("resp_path", ""))
+                    if stale_p.exists():
+                        try:
+                            stale_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    continue
+                actual_resp = Path(evt.get("resp_path", resp_path))
+                if not actual_resp.exists():
+                    return {"ok": False, "error_kind": "ipc", "error": "Response IPC file missing"}
+                data = json.loads(actual_resp.read_text(encoding="utf-8"))
+                if data.get("job_uuid") not in ("", job_uuid):
+                    return {"ok": False, "error_kind": "ipc_mismatch", "error": "job_uuid mismatch in worker response"}
+                return data
+        except Exception as exc:
+            self.start()
+            return {"ok": False, "error_kind": "ipc", "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            for p in (req_path, resp_path):
+                try:
+                    if p.exists():
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+class ExtractorPool:
+    """Multi-worker persistent subprocess extractor pool with job_uuid atomic JSON IPC."""
+
+    def __init__(
+        self,
+        ipc_dir: Path | str = IPC_DIR,
+        task_timeout: int = TASK_TIMEOUT_SECONDS,
+        poll_interval: float = IPC_POLL_SECONDS,
+        num_workers: int = 1,
+    ) -> None:
+        self.ipc_dir = Path(ipc_dir)
+        self.ipc_dir.mkdir(parents=True, exist_ok=True)
+        self.task_timeout = int(task_timeout)
+        self.poll_interval = float(poll_interval)
+        self.num_workers = max(1, min(8, int(num_workers)))
+        self._ctx = multiprocessing.get_context("spawn")
+        self._slots: list[_WorkerSlot] = [
+            _WorkerSlot(self._ctx, self.ipc_dir, self.poll_interval) for _ in range(self.num_workers)
+        ]
+        self._free_slots: queue.Queue[_WorkerSlot] = queue.Queue()
+        for slot in self._slots:
+            self._free_slots.put(slot)
+        self._close_lock = threading.Lock()
+        self._closed = False
 
     def _dispatch(
         self,
@@ -776,62 +852,23 @@ class ExtractorPool:
         timeout: int | None = None,
         stop_event: threading.Event | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        if self._closed:
+            return {"ok": False, "error_kind": "closed", "error": "ExtractorPool is closed"}
+        wait_s = float(timeout if timeout is not None else self.task_timeout)
+        slot: _WorkerSlot | None = None
+        while slot is None:
+            if self._closed or (stop_event is not None and stop_event.is_set()):
+                return {"ok": False, "error_kind": "stopped", "error": "Stopped while waiting for worker"}
+            try:
+                slot = self._free_slots.get(timeout=0.25)
+            except queue.Empty:
+                continue
+        try:
             if self._closed:
                 return {"ok": False, "error_kind": "closed", "error": "ExtractorPool is closed"}
-            self._ensure_alive()
-            job_uuid = uuid.uuid4().hex
-            payload = dict(payload)
-            payload["job_uuid"] = job_uuid
-            req_path = self.ipc_dir / f"req_{job_uuid}.json"
-            resp_path = self.ipc_dir / f"resp_{job_uuid}.json"
-            atomic_write_json(req_path, payload, indent=0)
-            wait_s = float(timeout if timeout is not None else self.task_timeout)
-            deadline = time.monotonic() + wait_s
-
-            try:
-                self._cmd_q.put({"job_uuid": job_uuid, "req_path": str(req_path)})
-                while True:
-                    if stop_event is not None and stop_event.is_set():
-                        self._start_worker()
-                        return {"ok": False, "error_kind": "stopped", "error": "Stopped by stop_event"}
-                    if self._proc is None or not self._proc.is_alive():
-                        self._start_worker()
-                        return {"ok": False, "error_kind": "worker_died", "error": "Worker exited unexpectedly; restarted"}
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0.0:
-                        self._start_worker()
-                        return {"ok": False, "error_kind": "timeout", "error": f"Extraction timed out after {wait_s}s; worker restarted"}
-                    try:
-                        evt = self._evt_q.get(timeout=min(self.poll_interval, remaining))
-                    except queue.Empty:
-                        continue
-                    # Ignore any stale event not matching current job_uuid
-                    if evt.get("job_uuid") != job_uuid:
-                        stale_p = Path(evt.get("resp_path", ""))
-                        if stale_p.exists():
-                            try:
-                                stale_p.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                        continue
-                    actual_resp = Path(evt.get("resp_path", resp_path))
-                    if not actual_resp.exists():
-                        return {"ok": False, "error_kind": "ipc", "error": "Response IPC file missing"}
-                    data = json.loads(actual_resp.read_text(encoding="utf-8"))
-                    if data.get("job_uuid") not in ("", job_uuid):
-                        return {"ok": False, "error_kind": "ipc_mismatch", "error": "job_uuid mismatch in worker response"}
-                    return data
-            except Exception as exc:
-                self._start_worker()
-                return {"ok": False, "error_kind": "ipc", "error": f"{type(exc).__name__}: {exc}"}
-            finally:
-                for p in (req_path, resp_path):
-                    try:
-                        if p.exists():
-                            p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            return slot.dispatch(payload, wait_s=wait_s, stop_event=stop_event)
+        finally:
+            self._free_slots.put(slot)
 
     def extract(
         self,
@@ -864,6 +901,7 @@ class ExtractorPool:
         return self._dispatch({"type": "ipc_echo", "payload": payload}, timeout=timeout)
 
     def close(self) -> None:
-        with self._lock:
+        with self._close_lock:
             self._closed = True
-            self._stop_worker()
+            for slot in self._slots:
+                slot.stop()

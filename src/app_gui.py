@@ -590,7 +590,8 @@ class HunterApp(ctk.CTk):
                     self.progress.set(ratio),
                     self.lbl_stats.configure(
                         text=(
-                            f"{self._kw_progress_text} | PDF:{st.get('pdf_count',0)} · DOCX:{st.get('docx_count',0)} · "
+                            f"{self._kw_progress_text} | {st.get('urls_per_min', 0.0):.0f} URL/phút | "
+                            f"PDF:{st.get('pdf_count',0)} · DOCX:{st.get('docx_count',0)} · "
                             f"Web:{st.get('web_count',0)} | Lỗi:{st.get('failed',0)+st.get('security_blocked',0)} | "
                             f"Asset+{st.get('asset_harvest_count',0)} | DUP:{st.get('duplicate',0)}"
                         )
