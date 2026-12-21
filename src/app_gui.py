@@ -95,8 +95,10 @@ class HunterApp(ctk.CTk):
         self._pdf_lru: OrderedDict[tuple[str, int, int], Any] = OrderedDict()
         self._pdf_page_num: int = 1
         self._pdf_total_pages: int = 1
+        self._pdf_render_seq: int = 0
         self._current_draft_id: str = ""
         self._draft_items_cache: list[Any] = []
+        self._draft_item_by_iid: dict[str, Any] = {}
         self._last_exported_path: str = ""
 
         self._ensure_default_draft()
@@ -339,21 +341,41 @@ class HunterApp(ctk.CTk):
         left = ctk.CTkFrame(t)
         left.grid(row=1, column=0, sticky="nsew", padx=(6, 4), pady=(0, 6))
         left.grid_columnconfigure(0, weight=1)
-        left.grid_rowconfigure(1, weight=1)
+        left.grid_rowconfigure(2, weight=1)
 
         ibar = ctk.CTkFrame(left)
-        ibar.grid(row=0, column=0, sticky="ew", padx=6, pady=4)
-        ctk.CTkButton(ibar, text="▲ Lên", width=64, command=lambda: self._move_selected_draft_item(-1)).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(ibar, text="▼ Xuống", width=72, command=lambda: self._move_selected_draft_item(1)).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(ibar, text="Xóa câu", width=72, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=3, pady=4)
-        self.opt_edit_mode = ctk.CTkOptionMenu(ibar, values=list(EDIT_MODES.values()), width=210)
+        ibar.grid(row=0, column=0, sticky="ew", padx=6, pady=(4, 2))
+        ctk.CTkButton(ibar, text="▲", width=36, command=lambda: self._move_selected_draft_item(-1)).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="▼", width=36, command=lambda: self._move_selected_draft_item(1)).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="Xóa đã chọn", width=92, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="Xóa sạch Giỏ", width=96, fg_color="#6e1d1e", command=self._clear_current_draft).pack(side="left", padx=3, pady=4)
+        self.opt_edit_mode = ctk.CTkOptionMenu(ibar, values=list(EDIT_MODES.values()), width=190)
         self.opt_edit_mode.set(EDIT_MODES["CLEAN_0_AI"])
         self.opt_edit_mode.pack(side="left", padx=4, pady=4)
-        ctk.CTkButton(ibar, text="Làm sạch / Biên tập", width=120, command=self._on_apply_edit_mode).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="Làm sạch", width=80, command=self._on_apply_edit_mode).pack(side="left", padx=2, pady=4)
 
-        self.lst_draft_items = tk.Listbox(left, bg="#1d1e22", fg="#e6e6e6", selectbackground="#2b5b84", font=("Consolas", 10))
-        self.lst_draft_items.grid(row=1, column=0, sticky="nsew", padx=6, pady=(2, 6))
-        self.lst_draft_items.bind("<<ListboxSelect>>", self._on_select_draft_item)
+        self.lbl_draft_summary = ctk.CTkLabel(left, text="Giỏ: 0 câu", anchor="w", text_color="#9aa5b1")
+        self.lbl_draft_summary.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 2))
+
+        d_tree_f = ctk.CTkFrame(left)
+        d_tree_f.grid(row=2, column=0, sticky="nsew", padx=6, pady=(2, 6))
+        d_tree_f.grid_columnconfigure(0, weight=1)
+        d_tree_f.grid_rowconfigure(0, weight=1)
+        d_cols = ("stt", "qtype", "ans", "text")
+        self.tree_draft = ttk.Treeview(d_tree_f, columns=d_cols, show="headings", selectmode="extended", style="Studio.Treeview")
+        self.tree_draft.heading("stt", text="Câu")
+        self.tree_draft.heading("qtype", text="Loại")
+        self.tree_draft.heading("ans", text="ĐA")
+        self.tree_draft.heading("text", text="Nội dung câu hỏi")
+        self.tree_draft.column("stt", width=48, anchor="center", stretch=False)
+        self.tree_draft.column("qtype", width=86, anchor="center", stretch=False)
+        self.tree_draft.column("ans", width=46, anchor="center", stretch=False)
+        self.tree_draft.column("text", width=360, anchor="w", stretch=True)
+        d_ysb = ttk.Scrollbar(d_tree_f, orient="vertical", command=self.tree_draft.yview)
+        self.tree_draft.configure(yscrollcommand=d_ysb.set)
+        self.tree_draft.grid(row=0, column=0, sticky="nsew")
+        d_ysb.grid(row=0, column=1, sticky="ns")
+        self.tree_draft.bind("<<TreeviewSelect>>", self._on_select_draft_item)
 
         right = ctk.CTkScrollableFrame(t)
         right.grid(row=1, column=1, sticky="nsew", padx=(4, 6), pady=(0, 6))
@@ -758,31 +780,50 @@ class HunterApp(ctk.CTk):
             cache_key = (local_path, self._pdf_page_num, zoom_pct)
             if cache_key in self._pdf_lru:
                 self._pdf_lru.move_to_end(cache_key)
-                ctk_img = self._pdf_lru[cache_key]
-            else:
+                self.lbl_pdf_page.configure(text=f"Trang {self._pdf_page_num}/{self._pdf_total_pages}")
+                self.lbl_pdf_canvas.configure(image=self._pdf_lru[cache_key], text="")
+                return
+
+            # Render PDF page off the UI thread so flipping pages never stutters
+            self._pdf_render_seq += 1
+            seq = self._pdf_render_seq
+            page_req = self._pdf_page_num
+            self.lbl_pdf_canvas.configure(image=None, text=f"Đang render trang {page_req}...")
+
+            def _render_bg() -> None:
                 try:
                     import pymupdf
                     from PIL import Image as PILImage
 
                     doc = pymupdf.open(local_path)
                     try:
-                        self._pdf_total_pages = max(1, len(doc))
-                        self._pdf_page_num = min(self._pdf_page_num, self._pdf_total_pages)
-                        page = doc[self._pdf_page_num - 1]
+                        total_p = max(1, len(doc))
+                        p_idx = min(page_req, total_p) - 1
                         scale = zoom_pct / 100.0
-                        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+                        pix = doc[p_idx].get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
                         pil_img = PILImage.frombytes("RGB", [pix.width, pix.height], pix.samples)
-                        ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(pix.width, pix.height))
+                        w, h = pix.width, pix.height
                     finally:
                         doc.close()
+                except Exception as exc:
+                    self.after(0, lambda: self.lbl_pdf_canvas.configure(image=None, text=f"Lỗi render PDF: {exc}") if seq == self._pdf_render_seq else None)
+                    return
+
+                def _apply() -> None:
+                    if self._closing or seq != self._pdf_render_seq:
+                        return
+                    ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(w, h))
                     self._pdf_lru[cache_key] = ctk_img
                     while len(self._pdf_lru) > _PDF_LRU_MAX:
                         self._pdf_lru.popitem(last=False)
-                except Exception as exc:
-                    self.lbl_pdf_canvas.configure(image=None, text=f"Lỗi render PDF: {exc}")
-                    return
-            self.lbl_pdf_page.configure(text=f"Trang {self._pdf_page_num}/{self._pdf_total_pages}")
-            self.lbl_pdf_canvas.configure(image=ctk_img, text="")
+                    self._pdf_total_pages = total_p
+                    self._pdf_page_num = p_idx + 1
+                    self.lbl_pdf_page.configure(text=f"Trang {self._pdf_page_num}/{self._pdf_total_pages}")
+                    self.lbl_pdf_canvas.configure(image=ctk_img, text="")
+
+                self.after(0, _apply)
+
+            threading.Thread(target=_render_bg, daemon=True).start()
             return
 
         self.lbl_pdf_canvas.pack_forget()
@@ -827,59 +868,71 @@ class HunterApp(ctk.CTk):
 
     def _vault_add_checked_to_draft(self) -> None:
         sel = self.tree_vault.selection()
-        rows = [self._vault_rows_by_iid[i] for i in sel if i in self._vault_rows_by_iid]
+        rows = [dict(self._vault_rows_by_iid[i]) for i in sel if i in self._vault_rows_by_iid]
         if not rows:
             messagebox.showinfo("Chưa chọn", "Chọn ít nhất 1 dòng trong bảng (dùng Ctrl/Shift để chọn nhiều).")
             return
-        added = sum(self._ingest_row_into_draft(r) for r in rows)
-        self._append_log(f"[Giỏ Soạn Thảo] Đã nạp {added} mục từ {len(rows)} tài liệu.")
-        self._refresh_draft_ui()
+        page_spec = self.ent_page_range.get().strip()
+        draft_id = self._current_draft_id
+        self._set_live_status(None, f"Đang tách câu & nạp {len(rows)} tài liệu vào Giỏ (chạy nền)...")
+
+        def _job() -> None:
+            batch = self._collect_rows_for_draft(rows, page_spec)
+            inserted, skipped = self.db.add_draft_items_batch(draft_id, batch, dedupe_exact=True)
+            self._append_log(f"[Giỏ Soạn Thảo] Nạp xong {inserted} câu mới (tự bỏ {skipped} câu trùng) từ {len(rows)} tài liệu.")
+            self._set_live_status(None, f"Đã nạp {inserted} câu vào Giỏ (bỏ {skipped} trùng).")
+            self.after(0, self._refresh_draft_ui)
+
+        threading.Thread(target=_job, daemon=True).start()
 
     def _vault_add_current_whole(self) -> None:
         if self._current_vault_row is None:
             return
-        cnt = self._ingest_row_into_draft(self._current_vault_row)
-        self._append_log(f"[Giỏ Soạn Thảo] Đã nạp {cnt} mục từ tài liệu đang xem.")
-        self._refresh_draft_ui()
+        row = dict(self._current_vault_row)
+        page_spec = self.ent_page_range.get().strip()
+        draft_id = self._current_draft_id
 
-    def _ingest_row_into_draft(self, row: Any) -> int:
-        text = self._extract_selected_pages_text(row)
-        units = split_exam_questions(text)
-        doc_id = str(row["doc_id"] or "")
-        lp = str(row["local_file_path"] or "")
-        if units and str(row["file_ext"] or "").lower() == "pdf" and lp and Path(lp).exists():
-            pages = parse_page_range(self.ent_page_range.get(), int(row["page_count"] or 1))
-            crop_pdf_question_images(lp, units, doc_id=doc_id or "pdf", out_dir=ORIGINALS_DIR, page_numbers=pages)
-        if units:
-            for u in units:
-                self.db.add_draft_item(
-                    self._current_draft_id,
-                    question_text=u.question_text,
-                    options=u.options,
-                    image_paths=u.image_paths,
-                    answer_key=u.answer_key,
-                    solution_text=u.solution_text,
-                    question_type=u.question_type,
-                    source_doc_id=doc_id,
-                    source_page=u.source_page,
-                    shared_context_id=u.shared_context_id,
-                    shared_context_text=u.shared_context_text,
-                )
-            return len(units)
-        if text.strip():
-            self.db.add_draft_item(
-                self._current_draft_id,
-                question_text=text.strip()[:8000],
-                question_type="ESSAY",
-                source_doc_id=doc_id,
-            )
-            return 1
-        return 0
+        def _job() -> None:
+            batch = self._collect_rows_for_draft([row], page_spec)
+            inserted, skipped = self.db.add_draft_items_batch(draft_id, batch, dedupe_exact=True)
+            self._append_log(f"[Giỏ Soạn Thảo] Đã nạp {inserted} câu (bỏ {skipped} trùng) từ tài liệu đang xem.")
+            self.after(0, self._refresh_draft_ui)
 
-    def _extract_selected_pages_text(self, row: Any) -> str:
+        threading.Thread(target=_job, daemon=True).start()
+
+    def _collect_rows_for_draft(self, rows: list[dict[str, Any]], page_spec: str) -> list[dict[str, Any]]:
+        batch: list[dict[str, Any]] = []
+        for row in rows:
+            text = self._extract_selected_pages_text(row, page_spec=page_spec)
+            units = split_exam_questions(text)
+            doc_id = str(row.get("doc_id") or "")
+            lp = str(row.get("local_file_path") or "")
+            if units and str(row.get("file_ext") or "").lower() == "pdf" and lp and Path(lp).exists():
+                pages = parse_page_range(page_spec, max(1, int(row.get("page_count") or 1)))
+                crop_pdf_question_images(lp, units, doc_id=doc_id or "pdf", out_dir=ORIGINALS_DIR, page_numbers=pages)
+            if units:
+                for u in units:
+                    batch.append(
+                        {
+                            "question_text": u.question_text,
+                            "options": u.options,
+                            "image_paths": u.image_paths,
+                            "answer_key": u.answer_key,
+                            "solution_text": u.solution_text,
+                            "question_type": u.question_type,
+                            "source_doc_id": doc_id,
+                            "source_page": u.source_page,
+                            "shared_context_id": u.shared_context_id,
+                            "shared_context_text": u.shared_context_text,
+                        }
+                    )
+            elif text.strip():
+                batch.append({"question_text": text.strip()[:8000], "question_type": "ESSAY", "source_doc_id": doc_id})
+        return batch
+
+    def _extract_selected_pages_text(self, row: Any, page_spec: str = "") -> str:
         lp = str(row["local_file_path"] or "")
         ext = str(row["file_ext"] or "").lower()
-        page_spec = self.ent_page_range.get().strip()
         if ext == "pdf" and lp and Path(lp).exists():
             pages = parse_page_range(page_spec, max(1, int(row["page_count"] or 1)))
             cleaned, _rm = debrand_pdf_pages(lp, page_numbers=pages)
@@ -891,63 +944,83 @@ class HunterApp(ctk.CTk):
         if row is None:
             messagebox.showinfo("Chưa chọn tài liệu", "Chọn 1 tài liệu ở bảng bên trái trước khi tách câu.")
             return
-        text = self._extract_selected_pages_text(row)
-        units = split_exam_questions(text)
+        row_d = dict(row)
+        page_spec = self.ent_page_range.get().strip()
+
+        def _prep() -> None:
+            text = self._extract_selected_pages_text(row_d, page_spec=page_spec)
+            units = split_exam_questions(text)
+            doc_id = str(row_d.get("doc_id") or "doc")
+            lp = str(row_d.get("local_file_path") or "")
+            if units and str(row_d.get("file_ext") or "").lower() == "pdf" and lp and Path(lp).exists():
+                pages = parse_page_range(page_spec, max(1, int(row_d.get("page_count") or 1)))
+                crop_pdf_question_images(lp, units, doc_id=doc_id, out_dir=ORIGINALS_DIR, page_numbers=pages)
+            self.after(0, lambda: self._open_split_picker_window(units, doc_id))
+
+        threading.Thread(target=_prep, daemon=True).start()
+
+    def _open_split_picker_window(self, units: list[Any], doc_id: str) -> None:
         if not units:
             messagebox.showinfo("Không thấy cấu trúc Câu 1..N", "Tài liệu không khớp mẫu 'Câu 1.' — dùng nút '+ Đưa nguyên bài vào Giỏ'.")
             return
-        doc_id = str(row["doc_id"] or "doc")
-        lp = str(row["local_file_path"] or "")
-        if str(row["file_ext"] or "").lower() == "pdf" and lp and Path(lp).exists():
-            pages = parse_page_range(self.ent_page_range.get(), max(1, int(row["page_count"] or 1)))
-            crop_pdf_question_images(lp, units, doc_id=doc_id, out_dir=ORIGINALS_DIR, page_numbers=pages)
 
         win = ctk.CTkToplevel(self)
         win.title(f"Chọn câu hỏi đã tách ({len(units)} câu) — GDPT 2018")
-        win.geometry("760x560")
+        win.geometry("820x560")
         win.grab_set()
 
-        scroll = ctk.CTkScrollableFrame(win)
-        scroll.pack(fill="both", expand=True, padx=10, pady=8)
-        vars_list: list[tuple[ctk.BooleanVar, Any]] = []
-        for u in units:
-            v = ctk.BooleanVar(value=True)
-            vars_list.append((v, u))
-            flags = []
-            if u.answer_key:
-                flags.append(f"ĐA:{u.answer_key}")
-            if u.image_paths:
-                flags.append(f"Ảnh:{len(u.image_paths)}")
-            if u.shared_context_id:
-                flags.append("NgữCảnh")
-            tag_s = f"[{' | '.join(flags)}] " if flags else ""
-            preview = u.question_text.replace("\n", " ")[:95]
-            ctk.CTkCheckBox(scroll, text=f"Câu {u.orig_number} ({u.question_type}) {tag_s}{preview}", variable=v).pack(anchor="w", padx=6, pady=2)
+        tf = ctk.CTkFrame(win)
+        tf.pack(fill="both", expand=True, padx=10, pady=8)
+        tf.grid_columnconfigure(0, weight=1)
+        tf.grid_rowconfigure(0, weight=1)
+        tree = ttk.Treeview(tf, columns=("num", "type", "ans", "img", "txt"), show="headings", selectmode="extended", style="Studio.Treeview")
+        for col, lbl, w in (("num", "Câu", 50), ("type", "Loại", 95), ("ans", "ĐA", 50), ("img", "Ảnh", 46), ("txt", "Nội dung", 540)):
+            tree.heading(col, text=lbl)
+            tree.column(col, width=w, anchor="center" if col != "txt" else "w", stretch=(col == "txt"))
+        sb = ttk.Scrollbar(tf, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+
+        unit_by_iid: dict[str, Any] = {}
+        all_iids: list[str] = []
+        for idx, u in enumerate(units):
+            iid = f"q_{idx}"
+            unit_by_iid[iid] = u
+            all_iids.append(iid)
+            tree.insert("", "end", iid=iid, values=(u.orig_number, u.question_type, u.answer_key or "—", len(u.image_paths), u.question_text.replace("\n", " ")[:110]))
+        tree.selection_set(all_iids)
 
         def _commit() -> None:
-            cnt = 0
-            for v, u in vars_list:
-                if not v.get():
-                    continue
-                self.db.add_draft_item(
-                    self._current_draft_id,
-                    question_text=u.question_text,
-                    options=u.options,
-                    image_paths=u.image_paths,
-                    answer_key=u.answer_key,
-                    solution_text=u.solution_text,
-                    question_type=u.question_type,
-                    source_doc_id=doc_id,
-                    source_page=u.source_page,
-                    shared_context_id=u.shared_context_id,
-                    shared_context_text=u.shared_context_text,
-                )
-                cnt += 1
+            chosen = [unit_by_iid[i] for i in tree.selection() if i in unit_by_iid]
             win.destroy()
-            self._append_log(f"[Tách Câu GDPT 2018] Đã đưa {cnt}/{len(units)} câu vào Giỏ Soạn Thảo.")
-            self._refresh_draft_ui()
+            if not chosen:
+                return
+            draft_id = self._current_draft_id
 
-        ctk.CTkButton(win, text="+ Đưa các câu đã chọn vào Giỏ Soạn Thảo", fg_color="#1f7a3e", command=_commit).pack(pady=(0, 10))
+            def _bg() -> None:
+                batch = [
+                    {
+                        "question_text": u.question_text,
+                        "options": u.options,
+                        "image_paths": u.image_paths,
+                        "answer_key": u.answer_key,
+                        "solution_text": u.solution_text,
+                        "question_type": u.question_type,
+                        "source_doc_id": doc_id,
+                        "source_page": u.source_page,
+                        "shared_context_id": u.shared_context_id,
+                        "shared_context_text": u.shared_context_text,
+                    }
+                    for u in chosen
+                ]
+                ins, sk = self.db.add_draft_items_batch(draft_id, batch, dedupe_exact=True)
+                self._append_log(f"[Tách Câu] Đã nạp {ins} câu vào Giỏ (bỏ {sk} câu trùng).")
+                self.after(0, self._refresh_draft_ui)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        ctk.CTkButton(win, text="+ Đưa các câu đang chọn vào Giỏ Soạn Thảo (Ctrl/Shift chọn bớt)", fg_color="#1f7a3e", command=_commit).pack(pady=(0, 10))
 
     # ------------------------------------------------------------------ TAB 3: Studio Drafts & Exports
     def _refresh_draft_ui(self) -> None:
@@ -977,12 +1050,24 @@ class HunterApp(ctk.CTk):
             self.ent_remove_terms.insert(0, ", ".join(terms))
 
         self._draft_items_cache = list(self.db.list_draft_items(self._current_draft_id))
-        self.lst_draft_items.delete(0, "end")
+        for item_id in self.tree_draft.get_children():
+            self.tree_draft.delete(item_id)
+        self._draft_item_by_iid.clear()
+        mcq_cnt = ans_cnt = 0
         for idx, it in enumerate(self._draft_items_cache, start=1):
+            iid = f"d_{idx}"
+            self._draft_item_by_iid[iid] = it
+            qtype = str(it["question_type"] or "ESSAY")
             ans = str(it["answer_key"] or "—")
-            st = str(it["ai_status"] or "CLEAN_0_AI")
-            txt = (str(it["edited_text"] or it["question_text"] or "")).replace("\n", " ")[:68]
-            self.lst_draft_items.insert("end", f"Câu {idx:02d} [{it['question_type']:<11}] [ĐA:{ans:<4}] [{st:<12}] {txt}")
+            if qtype == "MCQ_4":
+                mcq_cnt += 1
+            if ans != "—":
+                ans_cnt += 1
+            txt = (str(it["edited_text"] or it["question_text"] or "")).replace("\n", " ")[:95]
+            self.tree_draft.insert("", "end", iid=iid, values=(idx, qtype, ans, txt))
+        self.lbl_draft_summary.configure(
+            text=f"Giỏ: {len(self._draft_items_cache)} câu | Trắc nghiệm: {mcq_cnt} | Có đáp án: {ans_cnt} (Ctrl/Shift chọn nhiều)"
+        )
 
     def _on_switch_draft(self, label: str) -> None:
         self._current_draft_id = self._draft_id_by_label.get(label, self._current_draft_id)
@@ -1013,10 +1098,10 @@ class HunterApp(ctk.CTk):
         return dict(self.db.get_draft(self._current_draft_id) or {})
 
     def _selected_draft_item(self) -> Any:
-        sel = self.lst_draft_items.curselection()
-        if not sel or sel[0] >= len(self._draft_items_cache):
+        sel = self.tree_draft.selection()
+        if not sel:
             return None
-        return self._draft_items_cache[sel[0]]
+        return self._draft_item_by_iid.get(sel[0])
 
     def _on_select_draft_item(self, _evt: Any = None) -> None:
         it = self._selected_draft_item()
@@ -1049,24 +1134,46 @@ class HunterApp(ctk.CTk):
         self._refresh_draft_ui()
 
     def _delete_selected_draft_item(self) -> None:
-        it = self._selected_draft_item()
-        if it is None:
+        sel = self.tree_draft.selection()
+        ids = [str(self._draft_item_by_iid[i]["item_id"]) for i in sel if i in self._draft_item_by_iid]
+        if not ids:
             return
-        self.db.delete_draft_item(str(it["item_id"]))
+        self.db.delete_draft_items_batch(ids)
+        self._refresh_draft_ui()
+
+    def _clear_current_draft(self) -> None:
+        if not self._draft_items_cache:
+            return
+        if not messagebox.askyesno("Xóa sạch Giỏ", f"Xóa toàn bộ {len(self._draft_items_cache)} câu trong dự án hiện tại?"):
+            return
+        self.db.clear_draft(self._current_draft_id)
         self._refresh_draft_ui()
 
     def _on_dedupe_draft(self) -> None:
-        pairs = find_duplicate_draft_items([dict(r) for r in self._draft_items_cache], threshold=0.85)
-        if not pairs:
-            messagebox.showinfo("Quét trùng câu", "Không phát hiện cặp câu nào trùng (Cosine ≥ 0.85).")
+        snapshot = [dict(r) for r in self._draft_items_cache]
+        if len(snapshot) < 2:
+            messagebox.showinfo("Quét trùng câu", "Giỏ có ít hơn 2 câu.")
             return
-        msg = "\n".join(f"• Câu {p['pos_a']} ↔ Câu {p['pos_b']} (Cosine={p['similarity']:.2f})" for p in pairs[:15])
-        if messagebox.askyesno("Phát hiện câu trùng", f"Tìm thấy {len(pairs)} cặp trùng:\n{msg}\n\nXóa tự động các câu bị lặp phía sau?"):
-            to_del = {p["item_b_id"] for p in pairs}
-            for iid in to_del:
-                self.db.delete_draft_item(iid)
-            self._append_log(f"[Giỏ] Đã xóa {len(to_del)} câu trùng lặp.")
-            self._refresh_draft_ui()
+
+        def _bg() -> None:
+            t0 = time.perf_counter()
+            pairs = find_duplicate_draft_items(snapshot, threshold=0.85)
+            ms = (time.perf_counter() - t0) * 1000.0
+
+            def _ask() -> None:
+                if not pairs:
+                    messagebox.showinfo("Quét trùng câu", f"Không phát hiện câu trùng ({ms:.0f}ms).")
+                    return
+                msg = "\n".join(f"• Câu {p['pos_a']} ↔ Câu {p['pos_b']} (Cosine={p['similarity']:.2f})" for p in pairs[:15])
+                if messagebox.askyesno("Phát hiện câu trùng", f"Tìm thấy {len(pairs)} cặp trùng trong {ms:.0f}ms:\n{msg}\n\nXóa nhanh tất cả câu bị lặp phía sau?"):
+                    to_del = list({p["item_b_id"] for p in pairs})
+                    self.db.delete_draft_items_batch(to_del)
+                    self._append_log(f"[Giỏ] Đã xóa {len(to_del)} câu trùng lặp.")
+                    self._refresh_draft_ui()
+
+            self.after(0, _ask)
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _preview_debrand_diff(self) -> None:
         terms = [x.strip() for x in self.ent_remove_terms.get().split(",") if x.strip()]
@@ -1108,34 +1215,57 @@ class HunterApp(ctk.CTk):
             messagebox.showwarning("Giỏ trống", "Hãy thêm ít nhất 1 câu/tài liệu từ Kho vào Giỏ trước khi xuất.")
             return
         meta = self._save_draft_branding()
+        items = [dict(r) for r in self._draft_items_cache]
         slug = safe_windows_slug(str(meta.get("title") or "tai_lieu"))
         out = EXPORTS_DIR / f"{slug}.pdf"
-        res = export_studio_pdf(meta, [dict(r) for r in self._draft_items_cache], out)
-        self._last_exported_path = res["path"]
-        self._append_log(f"[Xuất PDF A4] {out.name} | {res['question_count']} câu | glyph_ok={res['glyph_check']['ok']}")
-        messagebox.showinfo("Xuất PDF thành công", f"Đã xuất {res['question_count']} câu ra:\n{out}")
+        self.lbl_draft_summary.configure(text=f"Đang xuất PDF A4 ({len(items)} câu) chạy nền...")
+
+        def _bg() -> None:
+            try:
+                res = export_studio_pdf(meta, items, out)
+                self._last_exported_path = res["path"]
+                self._append_log(f"[Xuất PDF A4] {out.name} | {res['question_count']} câu | glyph_ok={res['glyph_check']['ok']}")
+                self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showinfo("Xuất PDF thành công", f"Đã xuất {res['question_count']} câu ra:\n{out}")))
+            except Exception as exc:
+                self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showerror("Lỗi xuất PDF", str(exc))))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _on_export_studio_docx(self) -> None:
         if not self._draft_items_cache:
             messagebox.showwarning("Giỏ trống", "Hãy thêm ít nhất 1 câu/tài liệu từ Kho vào Giỏ trước khi xuất.")
             return
         meta = self._save_draft_branding()
+        items = [dict(r) for r in self._draft_items_cache]
         slug = safe_windows_slug(str(meta.get("title") or "tai_lieu"))
         out = EXPORTS_DIR / f"{slug}.docx"
-        res = export_studio_docx(meta, [dict(r) for r in self._draft_items_cache], out)
-        self._last_exported_path = res["path"]
-        self._append_log(f"[Xuất Word] {out.name} | {res['question_count']} câu")
-        messagebox.showinfo("Xuất Word thành công", f"Đã xuất {res['question_count']} câu ra:\n{out}")
+        self.lbl_draft_summary.configure(text=f"Đang xuất Word .docx ({len(items)} câu) chạy nền...")
+
+        def _bg() -> None:
+            try:
+                res = export_studio_docx(meta, items, out)
+                self._last_exported_path = res["path"]
+                self._append_log(f"[Xuất Word] {out.name} | {res['question_count']} câu")
+                self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showinfo("Xuất Word thành công", f"Đã xuất {res['question_count']} câu ra:\n{out}")))
+            except Exception as exc:
+                self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showerror("Lỗi xuất Word", str(exc))))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _on_export_studio_md_json(self) -> None:
         if not self._draft_items_cache:
             messagebox.showwarning("Giỏ trống", "Giỏ Soạn Thảo đang trống.")
             return
         meta = self._save_draft_branding()
-        res = export_studio_markdown_and_json(meta, [dict(r) for r in self._draft_items_cache], EXPORTS_DIR)
-        self._last_exported_path = res["md_path"]
-        self._append_log(f"[Xuất MD/JSON] {Path(res['md_path']).name} + {Path(res['json_path']).name}")
-        messagebox.showinfo("Xuất MD/JSON thành công", f"{res['md_path']}\n{res['json_path']}")
+        items = [dict(r) for r in self._draft_items_cache]
+
+        def _bg() -> None:
+            res = export_studio_markdown_and_json(meta, items, EXPORTS_DIR)
+            self._last_exported_path = res["md_path"]
+            self._append_log(f"[Xuất MD/JSON] {Path(res['md_path']).name} + {Path(res['json_path']).name}")
+            self.after(0, lambda: messagebox.showinfo("Xuất MD/JSON thành công", f"{res['md_path']}\n{res['json_path']}"))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _on_open_last_export(self) -> None:
         if self._last_exported_path and Path(self._last_exported_path).exists():

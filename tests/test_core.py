@@ -740,6 +740,87 @@ class TestStudioM2M3(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_inline_mcq_qa_fast_dedupe_and_batch_draft_crud(self) -> None:
+        import time
+        from src.exam_splitter import split_exam_questions
+        from src.studio_editor import find_duplicate_draft_items
+
+        inline_exam = (
+            "Câu 1. Timin là nucleotit cấu tạo nên phân tử nào sau đây?\n"
+            "A. ADN B. mARN C. tARN D. rARN\n"
+            "Đáp án: A\n"
+            "Lời giải: Timin (T) chỉ có trong phân tử ADN.\n"
+            "Câu 2. Đơn phân cấu tạo nên protein là gì? A. Axit amin B. Nucleotit C. Glucozo D. Axit béo\n"
+            "Lời giải: Chọn A. Protein được cấu tạo từ các đơn phân là axit amin.\n"
+        )
+        units = split_exam_questions(inline_exam)
+        self.assertEqual(len(units), 2)
+        self.assertEqual(units[0].question_type, "MCQ_4")
+        self.assertEqual(len(units[0].options), 4)
+        self.assertEqual(units[0].answer_key, "A")
+        self.assertIn("ADN", units[0].solution_text)
+        self.assertEqual(units[1].question_type, "MCQ_4")
+        self.assertEqual(len(units[1].options), 4)
+        self.assertEqual(units[1].answer_key, "A")
+
+        # Fast O(N) dedupe on 300 questions (< 0.25s) catching both exact & near duplicates
+        synthetic = [
+            {
+                "item_id": f"it_{i}",
+                "position": i,
+                "question_text": f"Câu hỏi sinh học lớp 12 mã số {i} về cấu trúc phân tử ADN và quá trình nhân đôi bán bảo toàn.",
+            }
+            for i in range(298)
+        ]
+        synthetic.append(
+            {
+                "item_id": "dup_exact",
+                "position": 298,
+                "question_text": synthetic[10]["question_text"],
+            }
+        )
+        synthetic.append(
+            {
+                "item_id": "dup_near",
+                "position": 299,
+                "question_text": synthetic[20]["question_text"] + " Đáp án đúng nhất.",
+            }
+        )
+        t0 = time.perf_counter()
+        dups = find_duplicate_draft_items(synthetic, threshold=0.85)
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.25, f"Dedupe took too long: {elapsed:.3f}s")
+        dup_b_ids = {d["item_b_id"] for d in dups}
+        self.assertIn("dup_exact", dup_b_ids)
+        self.assertIn("dup_near", dup_b_ids)
+
+        # Single-transaction batch insert with auto exact dedupe + batch delete + clear
+        with tempfile.TemporaryDirectory() as tmp:
+            db = HunterDB(Path(tmp) / "batch.db", backups_dir=Path(tmp) / "bak", originals_dir=Path(tmp) / "orig")
+            try:
+                did = db.create_draft(title="Batch Test")
+                batch_in = [
+                    {"question_text": "Câu hỏi 1: ADN có cấu trúc mạch kép xoắn đều theo mô hình Watson Crick.", "question_type": "MCQ_4", "answer_key": "A"},
+                    {"question_text": "Câu hỏi 1: ADN có cấu trúc mạch kép xoắn đều theo mô hình Watson Crick.", "question_type": "MCQ_4", "answer_key": "A"},
+                    {"question_text": "Câu hỏi 2: Mã di truyền có tính đặc hiệu, phổ biến và thoái hóa.", "question_type": "MCQ_4", "answer_key": "B"},
+                    {"question_text": "Câu hỏi 3: Quá trình phiên mã diễn ra chủ yếu trong nhân tế bào.", "question_type": "MCQ_4", "answer_key": "C"},
+                ]
+                inserted, skipped = db.add_draft_items_batch(did, batch_in, dedupe_exact=True)
+                self.assertEqual(inserted, 3)
+                self.assertEqual(skipped, 1)
+                stored = db.list_draft_items(did)
+                self.assertEqual(len(stored), 3)
+
+                deleted = db.delete_draft_items_batch([str(stored[0]["item_id"]), str(stored[1]["item_id"])])
+                self.assertEqual(deleted, 2)
+                self.assertEqual(len(db.list_draft_items(did)), 1)
+
+                cleared = db.clear_draft(did)
+                self.assertEqual(cleared, 1)
+                self.assertEqual(len(db.list_draft_items(did)), 0)
+            finally:
+                db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

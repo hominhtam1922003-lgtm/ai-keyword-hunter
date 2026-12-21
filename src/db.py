@@ -1152,6 +1152,99 @@ class HunterDB:
 
         self.execute_write(_tx)
 
+    def delete_draft_items_batch(self, item_ids: list[str]) -> int:
+        """Delete multiple draft items in ONE single SQLite transaction."""
+        ids = [str(i) for i in item_ids if i]
+        if not ids:
+            return 0
+
+        def _tx(conn: sqlite3.Connection) -> int:
+            ph = ",".join("?" for _ in ids)
+            cur = conn.execute(f"DELETE FROM draft_items WHERE item_id IN ({ph})", ids)
+            return int(cur.rowcount)
+
+        return int(self.execute_write(_tx))
+
+    def clear_draft(self, draft_id: str) -> int:
+        """Remove all items from a draft in ONE transaction."""
+        def _tx(conn: sqlite3.Connection) -> int:
+            cur = conn.execute("DELETE FROM draft_items WHERE draft_id=?", (draft_id,))
+            return int(cur.rowcount)
+
+        return int(self.execute_write(_tx))
+
+    def add_draft_items_batch(
+        self,
+        draft_id: str,
+        items: list[dict[str, Any]],
+        *,
+        dedupe_exact: bool = True,
+    ) -> tuple[int, int]:
+        """Insert N draft items in ONE single SQLite transaction, skipping exact duplicates.
+
+        Returns (inserted_count, skipped_duplicates).
+        """
+        import re as _re
+
+        if not items:
+            return 0, 0
+        now_iso = utc_now_iso()
+
+        def _norm_key(t: str) -> str:
+            return _re.sub(r"\s+", " ", normalize_nfc(t or "").strip().lower())
+
+        def _tx(conn: sqlite3.Connection) -> tuple[int, int]:
+            existing_keys: set[str] = set()
+            if dedupe_exact:
+                for r in conn.execute("SELECT question_text, edited_text FROM draft_items WHERE draft_id=?", (draft_id,)).fetchall():
+                    existing_keys.add(_norm_key(str(r["edited_text"] or r["question_text"] or "")))
+            row = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM draft_items WHERE draft_id=?", (draft_id,)).fetchone()
+            pos = int(row[0]) if row else 0
+            inserted = 0
+            skipped = 0
+            for it in items:
+                q_txt = str(it.get("question_text") or "").strip()
+                if not q_txt:
+                    continue
+                key = _norm_key(q_txt)
+                if dedupe_exact and key in existing_keys:
+                    skipped += 1
+                    continue
+                existing_keys.add(key)
+                item_id = f"itm_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO draft_items (
+                        item_id, draft_id, position, source_doc_id, source_page,
+                        shared_context_id, shared_context_text, question_type, question_text,
+                        options_json, image_paths_json, answer_key, solution_text,
+                        ai_status, edited_text, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item_id, draft_id, pos,
+                        str(it.get("source_doc_id") or ""),
+                        int(it.get("source_page") or 0),
+                        str(it.get("shared_context_id") or ""),
+                        str(it.get("shared_context_text") or ""),
+                        str(it.get("question_type") or "ESSAY"),
+                        q_txt,
+                        json.dumps(it.get("options") or [], ensure_ascii=False),
+                        json.dumps(it.get("image_paths") or [], ensure_ascii=False),
+                        str(it.get("answer_key") or ""),
+                        str(it.get("solution_text") or ""),
+                        str(it.get("ai_status") or "CLEAN_0_AI"),
+                        str(it.get("edited_text") or q_txt),
+                        now_iso,
+                    ),
+                )
+                pos += 1
+                inserted += 1
+            conn.execute("UPDATE drafts SET updated_at=? WHERE draft_id=?", (now_iso, draft_id))
+            return inserted, skipped
+
+        return self.execute_write(_tx)
+
     # Backwards-compatible alias
     def save_extraction(self, url: str, **kwargs: Any) -> None:
         kwargs.pop("keyword", None)

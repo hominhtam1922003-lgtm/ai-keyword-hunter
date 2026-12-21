@@ -14,14 +14,28 @@ from src.text_utils import normalize_nfc
 _Q_HEAD_RE = re.compile(r"^\s*(?:Câu|Cau|Bài|Bai|Question)\s+(\d{1,3})\s*[:.)\-]\s*(.*)$", re.I)
 _PART_HEAD_RE = re.compile(r"^\s*(?:PHẦN|PART)\s+(?:I{1,3}|IV|[1-4])\b.*$", re.I)
 _ANSWER_SECTION_RE = re.compile(
-    r"^\s*(?:#{1,4}\s*)?(?:BẢNG\s+ĐÁP\s+ÁN|ĐÁP\s+ÁN\s*(?:VÀ|&)?\s*(?:HƯỚNG\s+DẪN|LỜI\s+GIẢI)?|HƯỚNG\s+DẪN\s+GIẢI|LỜI\s+GIẢI\s+CHI\s+TIẾT|ANSWER\s+KEY)\b",
+    r"^\s*(?:#{1,4}\s*)?(?:"
+    r"BẢNG\s+ĐÁP\s+ÁN|"
+    r"ĐÁP\s+ÁN\s*(?:(?:VÀ|&)\s*(?:HƯỚNG\s+DẪN|LỜI\s+GIẢI)(?:\s+CHI\s+TIẾT)?|THAM\s+KHẢO|CHÍNH\s+THỨC|ĐỀ\b)?\s*[:\-–—]?\s*$|"
+    r"HƯỚNG\s+DẪN\s+GIẢI(?:\s+CHI\s+TIẾT)?\s*[:\-–—]?\s*$|"
+    r"LỜI\s+GIẢI\s+CHI\s+TIẾT\s*[:\-–—]?\s*$|"
+    r"ANSWER\s+KEY\s*[:\-–—]?\s*$"
+    r")",
     re.I,
 )
 _CONTEXT_HEAD_RE = re.compile(
     r"^\s*(?:Read\s+the\s+following\s+passage|Đọc\s+(?:đoạn\s+văn|văn\s+bản|đoạn\s+trích|bài\s+thơ)\s+sau|Ngữ\s+liệu\s*:)",
     re.I,
 )
-_MCQ_OPT_RE = re.compile(r"(?:^|\s)([A-D])\s*[.)]\s+")
+_INLINE_ANSWER_RE = re.compile(
+    r"(?:^|\n)\s*(?:Đáp\s+án(?:\s+đúng)?|Chọn(?:\s+đáp\s+án)?|Answer)\s*[:.\-]?\s*([A-D]|[ĐS]{4}|-?\d+(?:[.,]\d+)?)\b.*",
+    re.I,
+)
+_INLINE_SOLUTION_SPLIT_RE = re.compile(
+    r"(?:^|\n)\s*(?:Lời\s+giải|Hướng\s+dẫn\s+giải|Giải\s+thích|Giải\s*:)\s*[:.\-]?\s*",
+    re.I,
+)
+_INLINE_OPT_SINGLE_SPACE_RE = re.compile(r"(?:^|\n|\s)([A-D])\s*[.)]\s+")
 _TF_OPT_RE = re.compile(r"^\s*([a-d])\s*\)\s+(.+)$")
 _INLINE_KEY_PAIR_RE = re.compile(r"\b(\d{1,3})\s*[.:\-)]\s*([A-D]|[ĐS]{4}|-?\d+(?:[.,]\d+)?)\b")
 
@@ -40,8 +54,33 @@ class QuestionUnit:
     image_paths: list[str] = field(default_factory=list)
 
 
+def _extract_inline_qa(raw_body: str) -> tuple[str, str, str]:
+    """Strip inline 'Đáp án: X' and 'Lời giải: ...' out of a question body so stem/options stay clean."""
+    body = raw_body or ""
+    inline_sol = ""
+    inline_ans = ""
+
+    # 1. Split off inline solution block first if present
+    m_sol = _INLINE_SOLUTION_SPLIT_RE.search(body)
+    if m_sol:
+        inline_sol = body[m_sol.end() :].strip()
+        body = body[: m_sol.start()].strip()
+        m_pick = re.search(r"(?:chọn|đáp\s+án(?:\s+đúng)?)\s*[:.\-]?\s*([A-D]|[ĐS]{4}|-?\d+(?:[.,]\d+)?)\b", inline_sol, re.I)
+        if m_pick:
+            inline_ans = m_pick.group(1).upper()
+
+    # 2. Extract standalone inline answer line ("Đáp án: B", "Chọn C")
+    m_ans = _INLINE_ANSWER_RE.search(body)
+    if m_ans:
+        if not inline_ans:
+            inline_ans = m_ans.group(1).upper()
+        body = (body[: m_ans.start()] + "\n" + body[m_ans.end() :]).strip()
+
+    return body, inline_ans, inline_sol
+
+
 def _split_options(body: str) -> tuple[str, list[str], str]:
-    """Detect MCQ_4 (A/B/C/D), TRUE_FALSE_4 (a/b/c/d), SHORT_ANSWER, or ESSAY."""
+    """Detect MCQ_4 (A/B/C/D single or multi-line), TRUE_FALSE_4 (a/b/c/d), SHORT_ANSWER, or ESSAY."""
     lines = [ln.rstrip() for ln in body.splitlines()]
 
     # Check True/False (a) b) c) d) at line start — GDPT 2018 Part II)
@@ -55,26 +94,33 @@ def _split_options(body: str) -> tuple[str, list[str], str]:
         stem = "\n".join(lines[:first_idx]).strip()
         return stem, [opt for _i, opt in tf_lines[:4]], "TRUE_FALSE_4"
 
-    # Check MCQ A. B. C. D. (single-line or multi-line)
-    matches = list(re.finditer(r"(?:^|\n|\s{2,})([A-D])\s*[.)]\s+", body))
-    # Require A..D sequence starting with A
-    labels = [m.group(1) for m in matches]
-    if "A" in labels and "B" in labels:
-        a_pos = labels.index("A")
-        ordered: list[re.Match[str]] = []
-        expected = ["A", "B", "C", "D"]
-        for m in matches[a_pos:]:
-            if expected and m.group(1) == expected[0]:
-                ordered.append(m)
-                expected.pop(0)
-        if len(ordered) >= 3:
-            stem = body[: ordered[0].start()].strip()
+    # Check MCQ A. B. C. D. — supports both multi-line AND single-space inline options
+    matches = list(_INLINE_OPT_SINGLE_SPACE_RE.finditer(body))
+    if matches:
+        # Search for the LAST clean A -> B -> C -> D (or A -> B -> C) sequence so stem letters like "A. Einstein" don't break it
+        best_seq: list[re.Match[str]] = []
+        for start_i, m_a in enumerate(matches):
+            if m_a.group(1) != "A":
+                continue
+            seq = [m_a]
+            expected = ["B", "C", "D"]
+            for m_nxt in matches[start_i + 1 :]:
+                if expected and m_nxt.group(1) == expected[0]:
+                    seq.append(m_nxt)
+                    expected.pop(0)
+                    if not expected:
+                        break
+            if len(seq) >= 3 and len(seq) >= len(best_seq):
+                best_seq = seq
+        if len(best_seq) >= 3:
+            stem = body[: best_seq[0].start()].strip()
             opts: list[str] = []
-            for i, m in enumerate(ordered):
-                end = ordered[i + 1].start() if i + 1 < len(ordered) else len(body)
-                opt_txt = body[m.end() : end].strip()
+            for i, m in enumerate(best_seq):
+                end = best_seq[i + 1].start() if i + 1 < len(best_seq) else len(body)
+                opt_txt = re.sub(r"\s+", " ", body[m.end() : end]).strip()
                 opts.append(f"{m.group(1)}. {opt_txt}")
-            return stem, opts, "MCQ_4"
+            if stem and all(len(o) > 2 for o in opts):
+                return stem, opts, "MCQ_4"
 
     low = body.lower()
     if any(tok in low for tok in ("trả lời ngắn", "điền đáp số", "kết quả làm tròn", "short answer")):
@@ -143,11 +189,26 @@ def split_exam_questions(text: str) -> list[QuestionUnit]:
         return []
 
     lines = norm.splitlines()
-    # Locate trailing Answer/Solution section (only after at least 25% of document so titles aren't misread)
+    # Locate trailing Answer/Solution section:
+    # Skip inline per-question "Hướng dẫn giải" / "Đáp án" if a subsequent monotonic Câu (last_q + 1) follows.
     answer_start: int | None = None
     min_idx = max(2, len(lines) // 4)
-    for i in range(min_idx, len(lines)):
-        if _ANSWER_SECTION_RE.match(lines[i]):
+    seen_q_before = 0
+    for i, ln in enumerate(lines):
+        mq = _Q_HEAD_RE.match(ln)
+        if mq:
+            seen_q_before = max(seen_q_before, int(mq.group(1)))
+            continue
+        if i >= min_idx and _ANSWER_SECTION_RE.match(ln):
+            # Look ahead to check if the next question continues monotonically (interleaved Q+A format)
+            next_q: int | None = None
+            for ahead in lines[i + 1 : i + 25]:
+                m_ahead = _Q_HEAD_RE.match(ahead)
+                if m_ahead:
+                    next_q = int(m_ahead.group(1))
+                    break
+            if next_q is not None and seen_q_before > 0 and next_q == seen_q_before + 1:
+                continue
             answer_start = i
             break
 
@@ -169,7 +230,8 @@ def split_exam_questions(text: str) -> list[QuestionUnit]:
         if cur_q_num is None:
             return
         raw_body = "\n".join(cur_buf).strip()
-        stem, opts, qtype = _split_options(raw_body)
+        clean_body, inline_ans, inline_sol = _extract_inline_qa(raw_body)
+        stem, opts, qtype = _split_options(clean_body)
         ctx_text = "\n".join(active_ctx_lines).strip() if active_ctx_id else ""
         units.append(
             QuestionUnit(
@@ -179,8 +241,8 @@ def split_exam_questions(text: str) -> list[QuestionUnit]:
                 options=opts,
                 shared_context_id=active_ctx_id,
                 shared_context_text=ctx_text,
-                answer_key=answers_map.get(cur_q_num, ""),
-                solution_text=solutions_map.get(cur_q_num, ""),
+                answer_key=answers_map.get(cur_q_num) or inline_ans,
+                solution_text=solutions_map.get(cur_q_num) or inline_sol,
             )
         )
         cur_q_num = None
