@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+data/
+dist/
+build/
+release/
+*.spec
+*.zip
+*.db
+*.db-wal
+*.db-shm
+*.bak
+self_test_report.json
+.env

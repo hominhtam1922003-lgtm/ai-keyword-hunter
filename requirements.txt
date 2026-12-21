@@ -1,0 +1,12 @@
+customtkinter
+ddgs
+trafilatura
+htmldate
+beautifulsoup4
+lxml
+pymupdf
+requests
+certifi
+reportlab
+defusedxml
+charset-normalizer
