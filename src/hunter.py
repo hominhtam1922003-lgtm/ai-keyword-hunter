@@ -312,6 +312,7 @@ class InProcessExtractor:
         last_modified: str = "",
         stop_event: threading.Event | None = None,
         save_raw: bool = True,
+        fast_date_only: bool = True,
     ) -> dict[str, Any]:
         import uuid
 
@@ -326,6 +327,7 @@ class InProcessExtractor:
                 "etag": etag,
                 "last_modified": last_modified,
                 "raw_stage_dir": str(self.stage_dir) if save_raw else "",
+                "fast_date_only": bool(fast_date_only),
             }
         )
 
@@ -608,9 +610,14 @@ class HunterPipeline:
                 return
 
             self.db.mark_status(url, "EXTRACTING", increment_attempts=True)
-            resp = self.extractor.extract(
-                url, keyword=kw, strict_pinning=strict_pinning, source_type=src_type
-            )
+            ext_kwargs: dict[str, Any] = {
+                "keyword": kw,
+                "strict_pinning": strict_pinning,
+                "source_type": src_type,
+            }
+            if isinstance(self.extractor, InProcessExtractor):
+                ext_kwargs["fast_date_only"] = (max_age_days <= 0)
+            resp = self.extractor.extract(url, **ext_kwargs)
 
             if not resp.get("ok"):
                 kind = resp.get("error_kind", "runtime")
@@ -965,13 +972,28 @@ class HunterPipeline:
                         enqueue_fn({"url": item.url, "keyword": item.keyword, "topic_group": topic_group or item.keyword, "depth": 0, "source_type": item.source_type, "title": item.title})
 
             def _search_one(kw: str) -> None:
+                import re as _re
+
                 if self.stop_event.is_set() or self.search_breaker.is_open(provider_name):
                     return
                 try:
                     found = provider.search(kw, max_results=max_results_per_kw, mode=mode, query_expansion=q_exp, strict_pinning=strict_pinning)
+                    # Auto-retry once with cleaner query if DDGS returned 0 (strip trailing 'pdf' / year)
+                    if not found and not self.stop_event.is_set():
+                        alt_kw = _re.sub(r"\b(?:pdf|20\d{2}-20\d{2}|20\d{2})\b", "", kw, flags=_re.I)
+                        alt_kw = _re.sub(r"\s+", " ", alt_kw).strip()
+                        if alt_kw and alt_kw.lower() != kw.lower():
+                            if not self.stop_event.wait(0.6):
+                                found = provider.search(alt_kw, max_results=max_results_per_kw, mode="Bài viết", query_expansion=False, strict_pinning=strict_pinning)
                     self.search_breaker.record_success(provider_name)
                     kept = 0
+                    skipped_blocked = 0
                     for item in found:
+                        # Pre-filter blocked_domains (scribd, studocu, 123doc...) BEFORE enqueuing so they never pollute errors
+                        dom_ok, _dom_why = is_domain_allowed(extract_domain(item.url), self.settings)
+                        if not dom_ok:
+                            skipped_blocked += 1
+                            continue
                         if strict_topic_guard_enabled and guard_topic:
                             ok_t, why_t = strict_topic_guard(item.url, item.title, guard_topic, snippet=item.snippet)
                             if not ok_t:
@@ -992,7 +1014,8 @@ class HunterPipeline:
                             keyword_progress_fn(cur_idx, total_kws, kw)
                         except Exception as exc:
                             self._logger.debug("keyword_progress_fn error: %s", exc)
-                    self._log(f"[Discovery] {cur_idx}/{total_kws} '{kw}' -> {kept}/{len(found)} URL")
+                    skip_note = f" (bỏ {skipped_blocked} web chặn)" if skipped_blocked else ""
+                    self._log(f"[Discovery] {cur_idx}/{total_kws} '{kw}' -> {kept}/{len(found)} URL{skip_note}")
                     delay = cooldown.wait_if_needed(len(found), self.stop_event)
                     if cooldown.consecutive_zeros >= 2:
                         self._log(f"[Cooldown] DDGS 0 URL ({cooldown.consecutive_zeros}x), nghỉ {delay:.1f}s")

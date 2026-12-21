@@ -44,16 +44,13 @@ def rewrite_google_drive_url(url: str) -> str | None:
     return None
 
 
-def resolve_assets_from_html(
-    html: str,
+def resolve_assets_from_soup(
+    soup: BeautifulSoup,
     base_url: str,
     *,
     max_candidates: int = 8,
 ) -> list[AssetCandidate]:
-    """Scan HTML for direct .pdf/.docx links, <a download>, <iframe>/<embed>/<object>, and Google Drive links."""
-    if not html:
-        return []
-    soup = BeautifulSoup(html, "lxml")
+    """Scan an already-parsed BeautifulSoup tree for PDF/DOCX/Google Drive assets (zero re-parse)."""
     seen: set[str] = set()
     candidates: list[AssetCandidate] = []
 
@@ -106,6 +103,18 @@ def resolve_assets_from_html(
 
     candidates.sort(key=lambda c: (-c.priority, c.url))
     return candidates[:max_candidates]
+
+
+def resolve_assets_from_html(
+    html: str,
+    base_url: str,
+    *,
+    max_candidates: int = 8,
+) -> list[AssetCandidate]:
+    """Scan HTML for direct .pdf/.docx links, <a download>, <iframe>/<embed>/<object>, and Google Drive links."""
+    if not html:
+        return []
+    return resolve_assets_from_soup(BeautifulSoup(html, "lxml"), base_url, max_candidates=max_candidates)
 
 
 def detect_verified_asset_ext(raw_bytes: bytes, content_type: str = "") -> str | None:

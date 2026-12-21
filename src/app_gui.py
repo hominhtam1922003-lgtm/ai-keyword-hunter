@@ -46,7 +46,7 @@ from src.studio_editor import EDIT_MODES, edit_draft_item, find_duplicate_draft_
 from src.studio_exporters import export_studio_docx, export_studio_markdown_and_json, export_studio_pdf
 
 _PDF_LRU_MAX = 5
-_LOG_MAX_LINES = 800
+_LOG_MAX_LINES = 300
 
 
 def _open_with_os(path: Path | str) -> None:
@@ -205,7 +205,7 @@ class HunterApp(ctk.CTk):
         ctk.CTkButton(left, text="Nhập file từ máy (.pdf / .docx / .txt / .md)", command=self._on_import_local_files).pack(fill="x", padx=8, pady=(8, 6))
         ctk.CTkLabel(
             left,
-            text="Chạy 100% độc lập (không cần Ollama): chấm điểm\ntự động 0ms + tải song song 10 luồng cực nhẹ RAM.",
+            text="Chạy 100% độc lập (không cần Ollama): chấm điểm\ntự động 0ms + tải 6 luồng nhẹ CPU/RAM, không đơ UI.",
             text_color="#9aa5b1",
             justify="left",
             font=ctk.CTkFont(size=11),
@@ -547,7 +547,7 @@ class HunterApp(ctk.CTk):
             return
         if self._log_queue:
             chunk = []
-            while self._log_queue:
+            while self._log_queue and len(chunk) < 25:
                 chunk.append(self._log_queue.popleft())
             self.txt_log.insert("end", "".join(chunk))
             self._log_lines_displayed += len(chunk)
@@ -660,7 +660,7 @@ class HunterApp(ctk.CTk):
         topic_group = self._active_topic_group or (keywords[0] if keywords else "manual")
         strict_guard = bool(self.chk_strict_topic_guard.get())
         self._kw_progress_text = f"Từ khóa 0/{len(keywords)}"
-        self._set_live_status(0.0, f"{self._kw_progress_text} | Đang tìm & tải song song 10 luồng...")
+        self._set_live_status(0.0, f"{self._kw_progress_text} | Đang tìm & tải song song 6 luồng siêu nhẹ...")
 
         def _kw_prog(idx: int, total: int, _kw: str) -> None:
             # Memory-only update — zero SQLite query on UI thread!
