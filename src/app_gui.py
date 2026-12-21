@@ -381,24 +381,31 @@ class HunterApp(ctk.CTk):
         right.grid(row=1, column=1, sticky="nsew", padx=(4, 6), pady=(0, 6))
 
         ctk.CTkLabel(right, text="Thương hiệu ấn phẩm:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=8, pady=(6, 2))
-        self.ent_brand_title = ctk.CTkEntry(right, placeholder_text="Tiêu đề tài liệu...")
-        self.ent_brand_title.pack(fill="x", padx=8, pady=2)
-        self.ent_brand_org = ctk.CTkEntry(right, placeholder_text="Tên đơn vị / Giáo viên / Trung tâm...")
-        self.ent_brand_org.pack(fill="x", padx=8, pady=2)
-        self.ent_brand_wm = ctk.CTkEntry(right, placeholder_text="Watermark chéo 45° (tùy chọn)...")
-        self.ent_brand_wm.pack(fill="x", padx=8, pady=2)
+
+        def _brand_row(lbl: str, placeholder: str) -> ctk.CTkEntry:
+            rf = ctk.CTkFrame(right, fg_color="transparent")
+            rf.pack(fill="x", padx=8, pady=2)
+            ctk.CTkLabel(rf, text=lbl, width=96, anchor="w").pack(side="left", padx=(0, 4))
+            ent = ctk.CTkEntry(rf, placeholder_text=placeholder)
+            ent.pack(side="left", fill="x", expand=True)
+            return ent
+
+        self.ent_brand_title = _brand_row("Tiêu đề bộ đề:", "VD: BỘ ĐỀ ÔN THI THPT LỚP 12...")
+        self.ent_brand_org = _brand_row("Thương hiệu:", "VD: Ôn Cùng Yubao...")
+        self.ent_brand_wm = _brand_row("Watermark 45°:", "Chữ mờ chéo giữa trang (tùy chọn)...")
         r_logo = ctk.CTkFrame(right, fg_color="transparent")
         r_logo.pack(fill="x", padx=8, pady=2)
+        ctk.CTkLabel(r_logo, text="Logo (.png):", width=96, anchor="w").pack(side="left", padx=(0, 4))
         self.ent_brand_logo = ctk.CTkEntry(r_logo, placeholder_text="Đường dẫn Logo (.png/.jpg)...")
         self.ent_brand_logo.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        ctk.CTkButton(r_logo, text="Chọn Logo", width=84, command=self._pick_logo).pack(side="left")
-        self.ent_remove_terms = ctk.CTkEntry(right, placeholder_text="Từ khóa thương hiệu cũ cần xóa (phẩy ngăn cách)...")
-        self.ent_remove_terms.pack(fill="x", padx=8, pady=(2, 4))
+        ctk.CTkButton(r_logo, text="Chọn Logo", width=80, command=self._pick_logo).pack(side="left")
+        self.ent_remove_terms = _brand_row("Xóa nguồn cũ:", "vietjack, vndoc, loigiaihay, tuyensinh247...")
 
         r_saveb = ctk.CTkFrame(right, fg_color="transparent")
-        r_saveb.pack(fill="x", padx=8, pady=(0, 6))
-        ctk.CTkButton(r_saveb, text="Lưu thông tin thương hiệu", command=self._save_draft_branding).pack(side="left", padx=(0, 6))
-        ctk.CTkButton(r_saveb, text="Xem Diff De-brand", command=self._preview_debrand_diff).pack(side="left")
+        r_saveb.pack(fill="x", padx=8, pady=(4, 6))
+        ctk.CTkButton(r_saveb, text="Lưu thương hiệu", width=120, command=self._save_draft_branding).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(r_saveb, text="Tẩy nguồn cả Giỏ", width=125, fg_color="#9a5b13", command=self._debrand_all_draft_items).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(r_saveb, text="Xem Diff", width=80, command=self._preview_debrand_diff).pack(side="left")
 
         ctk.CTkLabel(right, text="Nội dung câu đang chọn (sửa trực tiếp & lưu):", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=8, pady=(6, 2))
         self.txt_item_edit = ctk.CTkTextbox(right, height=200, font=ctk.CTkFont(family="Consolas", size=11))
@@ -1181,11 +1188,40 @@ class HunterApp(ctk.CTk):
         for it in self._draft_items_cache:
             _clean, rm = debrand_text(str(it["edited_text"] or it["question_text"] or ""), custom_terms=terms)
             removed_all.extend(rm)
+            sol = str(it["solution_text"] or "")
+            if sol:
+                _cs, rms = debrand_text(sol, custom_terms=terms)
+                removed_all.extend(rms)
         self.txt_item_sol.delete("1.0", "end")
         if removed_all:
-            self.txt_item_sol.insert("1.0", "Các dòng thương hiệu/URL cũ sẽ bị loại bỏ:\n- " + "\n- ".join(removed_all[:40]))
+            self.txt_item_sol.insert("1.0", f"Tìm thấy {len(removed_all)} dòng/từ khóa nguồn cũ sẽ bị xóa:\n- " + "\n- ".join(removed_all[:40]))
         else:
             self.txt_item_sol.insert("1.0", "Không phát hiện dòng rác/thương hiệu cũ nào trong giỏ hiện tại.")
+
+    def _debrand_all_draft_items(self) -> None:
+        self._save_draft_branding()
+        terms = [x.strip() for x in self.ent_remove_terms.get().split(",") if x.strip()]
+        snapshot = [dict(r) for r in self._draft_items_cache]
+        if not snapshot:
+            return
+        self.lbl_draft_summary.configure(text=f"Đang tẩy nguồn cũ trên {len(snapshot)} câu...")
+
+        def _bg() -> None:
+            changed = 0
+            total_rm = 0
+            for it in snapshot:
+                q0 = str(it.get("edited_text") or it.get("question_text") or "")
+                s0 = str(it.get("solution_text") or "")
+                q1, rm_q = debrand_text(q0, custom_terms=terms)
+                s1, rm_s = debrand_text(s0, custom_terms=terms) if s0 else ("", [])
+                if q1 != q0 or s1 != s0:
+                    self.db.update_draft_item(str(it["item_id"]), edited_text=q1, solution_text=s1)
+                    changed += 1
+                    total_rm += len(rm_q) + len(rm_s)
+            self._append_log(f"[Tẩy nguồn] Đã làm sạch {changed}/{len(snapshot)} câu (gỡ {total_rm} mục thương hiệu cũ).")
+            self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showinfo("Tẩy nguồn hoàn tất", f"Đã làm sạch {changed} câu, gỡ {total_rm} dòng/từ khóa nguồn cũ.")))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     def _on_apply_edit_mode(self) -> None:
         it = self._selected_draft_item()

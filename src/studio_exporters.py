@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from src.debrander import debrand_text
 from src.io_utils import atomic_write_json, atomic_write_text, safe_windows_slug
 from src.text_utils import normalize_nfc
 
@@ -105,6 +106,29 @@ def _wrap_long_urls(text: str, width: int = 55) -> str:
     return re.sub(r"https?://\S{45,}", _brk, text)
 
 
+def _debrand_items_for_export(
+    draft_meta: dict[str, Any],
+    draft_items: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Automatically apply debrand_text with draft_meta['custom_remove_terms_json'] before every export."""
+    terms = _parse_json_list(draft_meta.get("custom_remove_terms_json") or draft_meta.get("custom_remove_terms"))
+    cleaned_items: list[dict[str, Any]] = []
+    for raw in draft_items:
+        it = dict(raw)
+        for fld in ("edited_text", "question_text", "solution_text", "shared_context_text"):
+            val = str(it.get(fld) or "")
+            if val:
+                c_val, _rm = debrand_text(val, custom_terms=terms)
+                it[fld] = c_val
+        opts = _parse_json_list(it.get("options_json") or it.get("options"))
+        if opts and terms:
+            c_opts = [debrand_text(o, custom_terms=terms)[0] for o in opts]
+            it["options"] = c_opts
+            it["options_json"] = json.dumps(c_opts, ensure_ascii=False)
+        cleaned_items.append(it)
+    return cleaned_items
+
+
 def export_studio_pdf(
     draft_meta: dict[str, Any],
     draft_items: list[dict[str, Any]],
@@ -147,6 +171,7 @@ def export_studio_pdf(
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    draft_items = _debrand_items_for_export(draft_meta, draft_items)
     title = normalize_nfc(str(draft_meta.get("title") or "Tài Liệu Ôn Tập")).strip()
     org_name = normalize_nfc(str(draft_meta.get("org_name") or "")).strip()
     watermark = normalize_nfc(str(draft_meta.get("watermark_text") or "")).strip()
@@ -359,8 +384,10 @@ def export_studio_docx(
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
+    draft_items = _debrand_items_for_export(draft_meta, draft_items)
     title = normalize_nfc(str(draft_meta.get("title") or "Tài Liệu Ôn Tập")).strip()
     org_name = normalize_nfc(str(draft_meta.get("org_name") or "")).strip()
+    logo_path = str(draft_meta.get("logo_path") or "").strip()
 
     doc = python_docx.Document()
     normal_style = doc.styles["Normal"]
@@ -375,6 +402,14 @@ def export_studio_docx(
     ftr_p = section.footer.paragraphs[0]
     ftr_p.text = f"{title} — {org_name}" if org_name else title
     ftr_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    if logo_path and Path(logo_path).exists():
+        try:
+            p_logo = doc.add_paragraph()
+            p_logo.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            p_logo.add_run().add_picture(logo_path, width=Inches(0.85))
+        except Exception:
+            pass
 
     p_title = doc.add_paragraph()
     p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -486,6 +521,7 @@ def export_studio_markdown_and_json(
     exports_dir: Path | str,
 ) -> dict[str, str]:
     """Export auto-renumbered Markdown and Quiz JSON into exports_dir."""
+    draft_items = _debrand_items_for_export(draft_meta, draft_items)
     title = normalize_nfc(str(draft_meta.get("title") or "Tài Liệu Ôn Tập")).strip()
     slug = safe_windows_slug(title)
     out_dir = Path(exports_dir)

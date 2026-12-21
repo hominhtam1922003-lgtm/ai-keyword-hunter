@@ -102,9 +102,22 @@ def debrand_text(
     *,
     custom_terms: list[str] | None = None,
 ) -> tuple[str, list[str]]:
-    """Remove standalone old-brand/URL/phone/custom lines without touching mid-question numbers."""
+    """Remove standalone old-brand/URL/phone lines AND inline custom brand mentions without touching numbers."""
     norm = normalize_nfc(text or "")
-    custom_low = [t.strip().lower() for t in (custom_terms or []) if t and t.strip()]
+    custom_clean = [t.strip() for t in (custom_terms or []) if t and t.strip()]
+    custom_low = [t.lower() for t in custom_clean]
+    # Pre-compile safe inline scrubber for custom terms (matches "(Nguồn: vietjack.com)", "https://vietjack.com/...", or bare term)
+    inline_re = None
+    if custom_clean:
+        escaped = "|".join(re.escape(t) for t in sorted(custom_clean, key=len, reverse=True))
+        inline_re = re.compile(
+            rf"(?:\(\s*(?:nguồn|theo|xem\s+thêm)?\s*[:\-]?\s*[^()\n]*?(?:{escaped})[^()\n]*?\)"
+            rf"|https?://\S*(?:{escaped})\S*"
+            rf"|(?:nguồn|theo|biên\s+soạn|sưu\s+tầm)\s*[:\-]?\s*(?:{escaped})(?:\.[a-z.]{{2,8}})?"
+            rf"|(?<![0-9A-Za-zÀ-ỹĐđ])(?:{escaped})(?:\.(?:com|vn|net|edu\.vn|org))?(?![0-9A-Za-zÀ-ỹĐđ]))",
+            re.I,
+        )
+
     kept: list[str] = []
     removed: list[str] = []
 
@@ -116,12 +129,22 @@ def debrand_text(
         if _STANDALONE_BRAND_RE.match(stripped) or _PHONE_ONLY_LINE_RE.match(stripped):
             removed.append(stripped)
             continue
-        low = stripped.lower()
-        # Only strip lines matching custom brand terms if line is standalone/short (not a full exam question)
-        if custom_low and len(stripped) <= 140 and not re.match(r"^(?:câu|bài)\s+\d+", low):
-            if any(term in low for term in custom_low):
-                removed.append(stripped)
-                continue
+        # Strip inline brand tokens / parentheticals / URLs without nuking actual question text
+        if inline_re is not None and inline_re.search(line):
+            hits = [m.group(0).strip() for m in inline_re.finditer(line) if m.group(0).strip()]
+            new_line = inline_re.sub("", line)
+            new_line = re.sub(r"[ \t]{2,}", " ", new_line).strip(" -–—|:,;")
+            # Drop the leftover stub only if it was purely a source/promo wrapper (e.g. "Xem thêm tại", "Tải về tại")
+            stub_low = new_line.lower()
+            is_promo_stub = (not new_line) or (
+                len(new_line) <= 32
+                and any(tok in stub_low for tok in ("xem thêm", "tải về", "tải tại", "nguồn", "biên soạn", "sưu tầm", "tham khảo tại", "theo"))
+            )
+            if hits:
+                removed.extend(hits if not is_promo_stub else [stripped])
+            if not is_promo_stub:
+                kept.append(new_line)
+            continue
         kept.append(line)
 
     cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()

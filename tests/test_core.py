@@ -818,6 +818,22 @@ class TestStudioM2M3(unittest.TestCase):
                 cleared = db.clear_draft(did)
                 self.assertEqual(cleared, 1)
                 self.assertEqual(len(db.list_draft_items(did)), 0)
+
+                # Verify custom_remove_terms strips both inline & standalone brands automatically in exports
+                from src.studio_exporters import export_studio_markdown_and_json
+
+                did2 = db.create_draft(title="Ôn Cùng Yubao", org_name="Ôn Cùng Yubao", custom_remove_terms=["vietjack", "loigiaihay"])
+                db.add_draft_item(
+                    did2,
+                    question_text="Timin là nucleotit cấu tạo nên phân tử nào? (Nguồn: vietjack.com)\nXem thêm tại loigiaihay.com",
+                    answer_key="A",
+                    solution_text="Theo vietjack, Timin chỉ có trong ADN.",
+                )
+                mj = export_studio_markdown_and_json(dict(db.get_draft(did2)), [dict(r) for r in db.list_draft_items(did2)], Path(tmp))
+                md_out = Path(mj["md_path"]).read_text(encoding="utf-8")
+                self.assertNotIn("vietjack", md_out.lower())
+                self.assertNotIn("loigiaihay", md_out.lower())
+                self.assertIn("Timin", md_out)
             finally:
                 db.close()
 
