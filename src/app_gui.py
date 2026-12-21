@@ -42,7 +42,13 @@ from src.hunter import HunterPipeline
 from src.io_utils import cleanup_stale_files, safe_windows_slug
 from src.keyword_researcher import EXAM_SUBJECTS, infer_subject_from_text, research_keywords
 from src.security import redact_secrets
-from src.studio_editor import EDIT_MODES, edit_draft_item, find_duplicate_draft_items
+from src.studio_editor import (
+    EDIT_MODES,
+    batch_clean_draft_items,
+    edit_draft_item,
+    find_duplicate_draft_items,
+    sample_exam_from_bank,
+)
 from src.studio_exporters import export_studio_docx, export_studio_markdown_and_json, export_studio_pdf
 
 _PDF_LRU_MAX = 5
@@ -345,17 +351,25 @@ class HunterApp(ctk.CTk):
 
         ibar = ctk.CTkFrame(left)
         ibar.grid(row=0, column=0, sticky="ew", padx=6, pady=(4, 2))
-        ctk.CTkButton(ibar, text="▲", width=36, command=lambda: self._move_selected_draft_item(-1)).pack(side="left", padx=2, pady=4)
-        ctk.CTkButton(ibar, text="▼", width=36, command=lambda: self._move_selected_draft_item(1)).pack(side="left", padx=2, pady=4)
-        ctk.CTkButton(ibar, text="Xóa đã chọn", width=92, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(ibar, text="Xóa sạch Giỏ", width=96, fg_color="#6e1d1e", command=self._clear_current_draft).pack(side="left", padx=3, pady=4)
-        self.opt_edit_mode = ctk.CTkOptionMenu(ibar, values=list(EDIT_MODES.values()), width=190)
-        self.opt_edit_mode.set(EDIT_MODES["CLEAN_0_AI"])
-        self.opt_edit_mode.pack(side="left", padx=4, pady=4)
-        ctk.CTkButton(ibar, text="Làm sạch", width=80, command=self._on_apply_edit_mode).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="▲", width=32, command=lambda: self._move_selected_draft_item(-1)).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="▼", width=32, command=lambda: self._move_selected_draft_item(1)).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="Xóa chọn", width=76, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="Xóa sạch", width=74, fg_color="#6e1d1e", command=self._clear_current_draft).pack(side="left", padx=2, pady=4)
+        ctk.CTkButton(ibar, text="Chuẩn hóa & Lọc rác cả Giỏ", width=185, fg_color="#2563eb", command=self._on_batch_clean_draft).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="Bốc đề chuẩn (40/50 câu)...", width=180, fg_color="#0f766e", command=self._on_open_exam_builder_dialog).pack(side="left", padx=3, pady=4)
 
-        self.lbl_draft_summary = ctk.CTkLabel(left, text="Giỏ: 0 câu", anchor="w", text_color="#9aa5b1")
-        self.lbl_draft_summary.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 2))
+        fbar = ctk.CTkFrame(left, fg_color="transparent")
+        fbar.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 2))
+        self.lbl_draft_summary = ctk.CTkLabel(fbar, text="Giỏ: 0 câu", anchor="w", text_color="#9aa5b1")
+        self.lbl_draft_summary.pack(side="left", fill="x", expand=True)
+        self.opt_draft_filter = ctk.CTkOptionMenu(
+            fbar,
+            values=["Hiện: Tất cả", "Chỉ Có Đáp Án", "Chỉ Trắc Nghiệm", "Chỉ Tự Luận"],
+            width=145,
+            command=lambda _v: self._populate_draft_tree(),
+        )
+        self.opt_draft_filter.set("Hiện: Tất cả")
+        self.opt_draft_filter.pack(side="right", padx=(4, 0))
 
         d_tree_f = ctk.CTkFrame(left)
         d_tree_f.grid(row=2, column=0, sticky="nsew", padx=6, pady=(2, 6))
@@ -1057,23 +1071,34 @@ class HunterApp(ctk.CTk):
             self.ent_remove_terms.insert(0, ", ".join(terms))
 
         self._draft_items_cache = list(self.db.list_draft_items(self._current_draft_id))
+        self._populate_draft_tree()
+
+    def _populate_draft_tree(self) -> None:
         for item_id in self.tree_draft.get_children():
             self.tree_draft.delete(item_id)
         self._draft_item_by_iid.clear()
-        mcq_cnt = ans_cnt = 0
+        flt = self.opt_draft_filter.get() if hasattr(self, "opt_draft_filter") else "Hiện: Tất cả"
+        mcq_cnt = ans_cnt = shown_cnt = 0
         for idx, it in enumerate(self._draft_items_cache, start=1):
-            iid = f"d_{idx}"
-            self._draft_item_by_iid[iid] = it
             qtype = str(it["question_type"] or "ESSAY")
             ans = str(it["answer_key"] or "—")
-            if qtype == "MCQ_4":
+            if qtype in ("MCQ_4", "TRUE_FALSE_4"):
                 mcq_cnt += 1
             if ans != "—":
                 ans_cnt += 1
+            if flt == "Chỉ Có Đáp Án" and ans == "—":
+                continue
+            if flt == "Chỉ Trắc Nghiệm" and qtype not in ("MCQ_4", "TRUE_FALSE_4"):
+                continue
+            if flt == "Chỉ Tự Luận" and qtype in ("MCQ_4", "TRUE_FALSE_4"):
+                continue
+            iid = f"d_{idx}"
+            self._draft_item_by_iid[iid] = it
             txt = (str(it["edited_text"] or it["question_text"] or "")).replace("\n", " ")[:95]
             self.tree_draft.insert("", "end", iid=iid, values=(idx, qtype, ans, txt))
+            shown_cnt += 1
         self.lbl_draft_summary.configure(
-            text=f"Giỏ: {len(self._draft_items_cache)} câu | Trắc nghiệm: {mcq_cnt} | Có đáp án: {ans_cnt} (Ctrl/Shift chọn nhiều)"
+            text=f"Giỏ: {len(self._draft_items_cache)} câu (hiện {shown_cnt}) | Trắc nghiệm: {mcq_cnt} | Có đáp án: {ans_cnt}"
         )
 
     def _on_switch_draft(self, label: str) -> None:
@@ -1223,28 +1248,158 @@ class HunterApp(ctk.CTk):
 
         threading.Thread(target=_bg, daemon=True).start()
 
-    def _on_apply_edit_mode(self) -> None:
-        it = self._selected_draft_item()
-        if it is None:
-            messagebox.showinfo("Chưa chọn câu", "Chọn 1 câu trong danh sách bên trái.")
+    def _on_batch_clean_draft(self) -> None:
+        """One-click 0% AI cleaner across the entire Draft: unescape markdown, drop matrix/rubric junk, recover MCQ+QA, dedupe."""
+        snapshot = [dict(r) for r in self._draft_items_cache]
+        if not snapshot:
+            messagebox.showinfo("Giỏ trống", "Chưa có câu nào trong Giỏ.")
             return
-        label = self.opt_edit_mode.get()
-        mode_key = next((k for k, v in EDIT_MODES.items() if v == label), "CLEAN_0_AI")
+        self._save_draft_branding()
+        terms = [x.strip() for x in self.ent_remove_terms.get().split(",") if x.strip()]
+        drop_missing_fig = messagebox.askyesno(
+            "Chuẩn hóa & Lọc rác cả Giỏ",
+            f"Sẽ chạy làm sạch tự động (0% AI) trên toàn bộ {len(snapshot)} câu:\n"
+            "• Gỡ rác Markdown (\\[Nhận biết\\], \\[Vận dụng\\]...), tẩy tên nguồn cũ\n"
+            "• Xóa bảng Ma trận đặc tả / Thang điểm / dòng rác\n"
+            "• Tự phục hồi Trắc nghiệm (A/B/C/D) & Đáp án inline\n"
+            "• Xóa tự động câu bị trùng lặp (≥0.85)\n\n"
+            "Bạn có muốn XÓA LUÔN các câu 'Dựa vào hình/bảng...' không có ảnh đính kèm?",
+        )
+        self.lbl_draft_summary.configure(text=f"Đang chuẩn hóa & lọc rác {len(snapshot)} câu chạy nền...")
+
+        def _bg() -> None:
+            t0 = time.perf_counter()
+            res = batch_clean_draft_items(
+                snapshot,
+                custom_remove_terms=terms,
+                drop_junk=True,
+                drop_missing_figure=drop_missing_fig,
+                dedupe_threshold=0.85,
+            )
+            if res["delete_ids"]:
+                self.db.delete_draft_items_batch(res["delete_ids"])
+            if res["updates"]:
+                self.db.update_draft_items_batch(res["updates"])
+            ms = (time.perf_counter() - t0) * 1000.0
+            st = res["stats"]
+            summary = (
+                f"Hoàn tất trong {ms:.0f}ms ({st['total_in']} → còn {st['kept']} câu sạch):\n"
+                f"• Xóa ma trận/thang điểm/rác: {st['junk_removed']}\n"
+                f"• Xóa câu thiếu hình ảnh: {st['missing_fig_removed']}\n"
+                f"• Xóa câu trùng lặp: {st['dup_removed']}\n"
+                f"• Phục hồi Trắc nghiệm MCQ: +{st['mcq_recovered']}\n"
+                f"• Phục hồi Đáp án inline: +{st['ans_recovered']}"
+            )
+            self._append_log(f"[Chuẩn hóa Giỏ] {st['total_in']} -> {st['kept']} câu sạch ({ms:.0f}ms)")
+            self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showinfo("Đã chuẩn hóa xong!", summary)))
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_open_exam_builder_dialog(self) -> None:
+        """Smart Exam Builder modal: pick 28/40/50/100 clean questions from a huge bank into a brand-new ready-to-export Draft."""
+        snapshot = [dict(r) for r in self._draft_items_cache]
+        if not snapshot:
+            messagebox.showinfo("Giỏ trống", "Cần có câu hỏi trong Giỏ trước khi bốc đề chuẩn.")
+            return
+        meta = self._save_draft_branding()
         terms = [x.strip() for x in self.ent_remove_terms.get().split(",") if x.strip()]
 
-        def _job() -> None:
-            cli = None
-            if mode_key != "CLEAN_0_AI":
-                cli = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"])
-                if not cli.check_ollama(timeout=2).get("ok"):
-                    self._append_log("[Biên tập] Không có Ollama -> tự dùng chế độ Làm sạch 0% AI.")
-                    cli = None
-            res = edit_draft_item(dict(it), mode=mode_key, custom_remove_terms=terms, ai_client=cli)
-            self.db.update_draft_item(str(it["item_id"]), edited_text=res["edited_text"], ai_status=res["ai_status"])
-            self._append_log(f"[Biên tập:{mode_key}] status={res['ai_status']} warnings={res.get('warnings', [])}")
-            self.after(0, self._refresh_draft_ui)
+        win = ctk.CTkToplevel(self)
+        win.title("Bốc Bộ Đề Chuẩn từ Ngân Hàng Câu Hỏi (0% AI)")
+        win.geometry("500x390")
+        win.transient(self)
+        win.grab_set()
 
-        self._run_bg(_job)
+        ctk.CTkLabel(
+            win,
+            text=f"Ngân hàng hiện tại: {len(snapshot)} câu — chọn cấu hình bốc đề sạch sang Dự án mới:",
+            font=ctk.CTkFont(weight="bold"),
+            wraplength=460,
+        ).pack(anchor="w", padx=14, pady=(12, 8))
+
+        r_name = ctk.CTkFrame(win, fg_color="transparent")
+        r_name.pack(fill="x", padx=14, pady=4)
+        ctk.CTkLabel(r_name, text="Tên bộ đề mới:", width=110, anchor="w").pack(side="left")
+        ent_name = ctk.CTkEntry(r_name)
+        org_lbl = str(meta.get("org_name") or "").strip()
+        ent_name.insert(0, f"Đề chuẩn 40 câu - {org_lbl}" if org_lbl else "Đề Ôn Tập Chuẩn 40 Câu")
+        ent_name.pack(side="left", fill="x", expand=True)
+
+        r_cnt = ctk.CTkFrame(win, fg_color="transparent")
+        r_cnt.pack(fill="x", padx=14, pady=4)
+        ctk.CTkLabel(r_cnt, text="Số câu muốn bốc:", width=110, anchor="w").pack(side="left")
+        opt_cnt = ctk.CTkOptionMenu(r_cnt, values=["28", "40", "50", "80", "100", "150"], width=120)
+        opt_cnt.set("40")
+        opt_cnt.pack(side="left")
+
+        v_mcq = ctk.BooleanVar(value=True)
+        v_req_ans = ctk.BooleanVar(value=False)
+        v_pref_ans = ctk.BooleanVar(value=True)
+        v_no_fig = ctk.BooleanVar(value=True)
+        v_shuf = ctk.BooleanVar(value=True)
+
+        ctk.CTkCheckBox(win, text="Chỉ lấy câu Trắc nghiệm (MCQ_4 / Đúng-Sai)", variable=v_mcq).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkCheckBox(win, text="Ưu tiên câu đã có Đáp án & Lời giải lên trước", variable=v_pref_ans).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkCheckBox(win, text="BẮT BUỘC phải có Đáp án (bỏ câu thiếu đáp án)", variable=v_req_ans).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkCheckBox(win, text="Tự loại câu thiếu hình ('Dựa vào hình...', 'Quan sát bảng...')", variable=v_no_fig).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkCheckBox(win, text="Xáo trộn ngẫu nhiên & trộn đều nhiều tài liệu nguồn", variable=v_shuf).pack(anchor="w", padx=16, pady=4)
+
+        def _build() -> None:
+            target_n = int(opt_cnt.get() or "40")
+            new_title = ent_name.get().strip() or f"Đề chuẩn {target_n} câu"
+            win.destroy()
+            self.lbl_draft_summary.configure(text=f"Đang bốc {target_n} câu sạch từ {len(snapshot)} câu...")
+
+            def _bg() -> None:
+                picked = sample_exam_from_bank(
+                    snapshot,
+                    target_count=target_n,
+                    only_mcq=bool(v_mcq.get()),
+                    require_answer=bool(v_req_ans.get()),
+                    prefer_answer=bool(v_pref_ans.get()),
+                    drop_missing_figure=bool(v_no_fig.get()),
+                    shuffle=bool(v_shuf.get()),
+                    custom_remove_terms=terms,
+                )
+                if not picked:
+                    self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showwarning("Không đủ câu khớp", "Không tìm thấy câu nào khớp bộ lọc — thử bỏ tick 'Bắt buộc có đáp án' hoặc 'Chỉ lấy Trắc nghiệm'.")))
+                    return
+                new_did = self.db.create_draft(
+                    title=new_title,
+                    org_name=str(meta.get("org_name") or ""),
+                    logo_path=str(meta.get("logo_path") or ""),
+                    watermark_text=str(meta.get("watermark_text") or ""),
+                    custom_remove_terms=terms,
+                )
+                batch_rows = [
+                    {
+                        "source_doc_id": str(it.get("source_doc_id") or ""),
+                        "source_page": int(it.get("source_page") or 0),
+                        "shared_context_id": str(it.get("shared_context_id") or ""),
+                        "shared_context_text": str(it.get("shared_context_text") or ""),
+                        "question_type": str(it.get("question_type") or "MCQ_4"),
+                        "question_text": str(it.get("edited_text") or it.get("question_text") or ""),
+                        "options": json.loads(it["options_json"]) if isinstance(it.get("options_json"), str) else (it.get("options") or []),
+                        "image_paths": json.loads(it["image_paths_json"]) if isinstance(it.get("image_paths_json"), str) else (it.get("image_paths") or []),
+                        "answer_key": str(it.get("answer_key") or ""),
+                        "solution_text": str(it.get("solution_text") or ""),
+                    }
+                    for it in picked
+                ]
+                ins, _sk = self.db.add_draft_items_batch(new_did, batch_rows, dedupe_exact=True)
+                self._current_draft_id = new_did
+                self._append_log(f"[Bốc đề chuẩn] Đã tạo '{new_title}' gồm {ins} câu sạch (đã copy thương hiệu & logo).")
+                self.after(
+                    0,
+                    lambda: (
+                        self._refresh_draft_ui(),
+                        messagebox.showinfo("Bốc đề chuẩn thành công!", f"Đã tạo dự án mới '{new_title}' với {ins} câu sạch, sẵn sàng bấm Xuất PDF (A4) hoặc Xuất Word (.docx)!"),
+                    ),
+                )
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        ctk.CTkButton(win, text="Tạo Bộ Đề Chuẩn & Chuyển Sang Dự Án Mới", fg_color="#1f7a3e", height=36, command=_build).pack(fill="x", padx=16, pady=(14, 10))
 
     def _on_export_studio_pdf(self) -> None:
         if not self._draft_items_cache:

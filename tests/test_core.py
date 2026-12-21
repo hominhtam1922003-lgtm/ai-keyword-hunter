@@ -834,6 +834,51 @@ class TestStudioM2M3(unittest.TestCase):
                 self.assertNotIn("vietjack", md_out.lower())
                 self.assertNotIn("loigiaihay", md_out.lower())
                 self.assertIn("Timin", md_out)
+
+                # Verify 0% AI batch cleaner & smart exam sampler
+                from src.studio_editor import batch_clean_draft_items, sample_exam_from_bank
+
+                raw_bank = [
+                    {
+                        "item_id": "junk_matrix",
+                        "question_type": "ESSAY",
+                        "edited_text": "### Thang điểm:\n| TT | Chủ đề/Chương | Nội dung/đơn vị kiến thức | Mức độ đánh giá | Tỉ lệ % điểm |\n| --- | --- | --- | --- | --- |",
+                        "answer_key": "",
+                    },
+                    {
+                        "item_id": "q_fig",
+                        "question_type": "MCQ_4",
+                        "edited_text": r"\[Vận dụng\] Dựa vào hình 23.7a (trang 145), hãy xác định sinh khối của bậc dinh dưỡng cấp 2?",
+                        "options_json": '["A. 100", "B. 200", "C. 300", "D. 400"]',
+                        "answer_key": "A",
+                    },
+                    {
+                        "item_id": "q_good_1",
+                        "question_type": "ESSAY",
+                        "edited_text": r"\[Nhận biết\] Trong chu trình carbon, hoạt động nào trả lại khí CO2 vào khí quyển? A. Quang hợp B. Hô hấp sinh vật C. Cố định đạm D. Lắng đọng trầm tích" + "\nĐáp án: B",
+                        "answer_key": "",
+                    },
+                    {
+                        "item_id": "q_good_2",
+                        "question_type": "MCQ_4",
+                        "edited_text": r"\[Thông hiểu\] Đơn phân cấu tạo nên phân tử ADN là loại nào sau đây?",
+                        "options_json": '["A. Axit amin", "B. Nucleotit", "C. Glucozo", "D. Axit béo"]',
+                        "answer_key": "B",
+                    },
+                ]
+                cleaned = batch_clean_draft_items(raw_bank, drop_junk=True, drop_missing_figure=True)
+                self.assertEqual(cleaned["stats"]["junk_removed"], 1)
+                self.assertEqual(cleaned["stats"]["missing_fig_removed"], 1)
+                self.assertEqual(cleaned["stats"]["mcq_recovered"], 1)
+                self.assertEqual(cleaned["stats"]["ans_recovered"], 1)
+                self.assertEqual(cleaned["stats"]["kept"], 2)
+                for u in cleaned["updates"]:
+                    self.assertNotIn(r"\[", u["edited_text"])
+                    self.assertNotIn("[Nhận biết]", u["edited_text"])
+
+                sampled = sample_exam_from_bank(raw_bank, target_count=2, only_mcq=True, require_answer=True, drop_missing_figure=True, seed=42)
+                self.assertEqual(len(sampled), 2)
+                self.assertTrue(all(x["answer_key"] == "B" for x in sampled))
             finally:
                 db.close()
 
