@@ -52,6 +52,50 @@ EXAM_DOC_TYPES: tuple[str, ...] = (
     "tóm tắt lý thuyết công thức",
 )
 
+# Subject-aware high-signal document templates (avoids absurd combos like "công thức Ngữ văn")
+_SUBJECT_DOC_TYPES: dict[str, tuple[str, ...]] = {
+    "Ngữ văn": (
+        "đề thi đọc hiểu và nghị luận",
+        "đề cương ôn tập",
+        "bộ đề có đáp án chi tiết",
+        "phân tích tác phẩm trọng tâm",
+        "dàn ý nghị luận xã hội",
+        "tổng hợp kiến thức trọng tâm",
+    ),
+    "Tiếng Anh": (
+        "đề thi trắc nghiệm có đáp án",
+        "đề cương ôn tập ngữ pháp từ vựng",
+        "bộ đề thi thử có lời giải",
+        "bài tập đọc hiểu và viết lại câu",
+        "tổng hợp ngữ pháp trọng tâm",
+        "bài tập trắc nghiệm",
+    ),
+    "Lịch sử": (
+        "đề thi trắc nghiệm có đáp án",
+        "đề cương ôn tập",
+        "bộ đề có lời giải chi tiết",
+        "tóm tắt sự kiện mốc thời gian",
+        "bài tập trắc nghiệm đúng sai",
+        "tổng hợp kiến thức trọng tâm",
+    ),
+    "Địa lý": (
+        "đề thi trắc nghiệm có đáp án",
+        "đề cương ôn tập",
+        "bộ đề có lời giải",
+        "bài tập kỹ năng biểu đồ bảng số liệu",
+        "tóm tắt kiến thức trọng tâm",
+        "bài tập trắc nghiệm đúng sai",
+    ),
+    "GDKTPL": (
+        "đề thi trắc nghiệm có đáp án",
+        "đề cương ôn tập",
+        "bài tập tình huống có lời giải",
+        "tóm tắt kiến thức trọng tâm",
+        "bộ đề kiểm tra có đáp án",
+        "bài tập trắc nghiệm đúng sai",
+    ),
+}
+
 SGK_SERIES: tuple[str, ...] = (
     "Kết nối tri thức",
     "Chân trời sáng tạo",
@@ -244,38 +288,52 @@ def generate_tiered_keywords(
     root_topic: str,
     *,
     tier: str = "all",  # "core" | "sgk" | "all"
+    selected_subjects: list[str] | None = None,
     include_years: bool = True,
     max_count: int | None = None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Generate 3-tier structured Vietnamese keywords (Tier 1 Core, Tier 2 SGK GDPT 2018, Full Matrix)."""
+    """Generate 3-tier subject-aware Vietnamese keywords (Tier 1 Core, Tier 2 SGK GDPT 2018, Full Matrix)."""
     c = _extract_constraints(root_topic)
-    cur_year = date.today().year
-    school_years = [f"{cur_year - 1}-{cur_year}", f"{cur_year}-{cur_year + 1}"] if include_years else [""]
+    today = date.today()
+    # Realistic VN school year: Sep..Dec -> YYYY-(YYYY+1); Jan..Aug -> (YYYY-1)-YYYY
+    if today.month >= 9:
+        cur_sy = f"{today.year}-{today.year + 1}"
+        prev_sy = f"{today.year - 1}-{today.year}"
+    else:
+        cur_sy = f"{today.year - 1}-{today.year}"
+        prev_sy = f"{today.year - 2}-{today.year - 1}"
+    school_years = [cur_sy, prev_sy] if include_years else [""]
 
     tier1_core: list[str] = []
     tier2_sgk: list[str] = []
     groups: dict[str, int] = {}
 
     if c.is_exam:
-        subjects = [c.subject] if c.subject else list(EXAM_SUBJECTS)
-        stage_label = c.exam_stage or "ôn thi"
+        if selected_subjects:
+            subjects = [s for s in EXAM_SUBJECTS if s in selected_subjects] or list(EXAM_SUBJECTS)
+        elif c.subject:
+            subjects = [c.subject]
+        else:
+            subjects = list(EXAM_SUBJECTS)
+        stage_label = c.exam_stage
         grade_label = f"lớp {c.grade}" if c.grade else ""
         base_ctx = " ".join(x for x in (stage_label, grade_label) if x).strip()
 
         for subj in subjects:
-            # Tier 1 (Core): 2 broad high-yield keywords per subject
+            doc_types = _SUBJECT_DOC_TYPES.get(subj, EXAM_DOC_TYPES)
+            # Tier 1 (Core): 2 broad high-yield keywords per subject (no redundant "đề thi ôn thi")
             t1_subj = [
-                f"đề thi {stage_label} {subj} {grade_label} có đáp án".replace("  ", " ").strip(),
-                f"đề cương ôn tập {stage_label} {subj} {grade_label} pdf".replace("  ", " ").strip(),
+                " ".join(x for x in ("đề thi", stage_label, subj, grade_label, "có đáp án") if x).strip(),
+                " ".join(x for x in ("đề cương ôn tập", stage_label, subj, grade_label, "pdf") if x).strip(),
             ]
             tier1_core.extend(t1_subj)
 
-            # Tier 2 (SGK GDPT 2018 + full doc matrix)
+            # Tier 2 (SGK GDPT 2018 + subject-accurate doc matrix)
             t2_subj: list[str] = []
-            for doc in EXAM_DOC_TYPES:
+            for doc in doc_types:
                 for yr in school_years:
                     t2_subj.append(f"{doc} {subj} {base_ctx} {yr}".strip())
-                if c.grade is not None and doc in ("đề thi", "đề cương ôn tập", "bài tập trắc nghiệm"):
+                if c.grade is not None and doc in doc_types[:3]:
                     for sgk in SGK_SERIES:
                         t2_subj.append(f"{doc} {subj} {base_ctx} {sgk}".strip())
             t2_subj.append(f"tổng hợp kiến thức {subj} {base_ctx} có lời giải".strip())
@@ -283,6 +341,7 @@ def generate_tiered_keywords(
             groups[subj] = len(t1_subj) + (0 if tier == "core" else len(t2_subj))
     else:
         topic = c.root_topic
+        cur_year = today.year
         tier1_core = [
             f"tài liệu {topic} đầy đủ PDF",
             f"hướng dẫn {topic} chi tiết {cur_year}",
@@ -416,13 +475,20 @@ def research_keywords(
     root_topic: str,
     *,
     tier: str = "all",
+    selected_subjects: list[str] | None = None,
     max_count: int | None = None,
     use_ollama: bool = False,
     ai_client: Any = None,
     include_years: bool = True,
 ) -> tuple[list[str], dict[str, Any]]:
     """Combined 3-tier keyword research pipeline (Tier 1 Core + Tier 2 SGK + optional Tier 3 Ollama)."""
-    base_kws, meta = generate_tiered_keywords(root_topic, tier=tier, include_years=include_years, max_count=None)
+    base_kws, meta = generate_tiered_keywords(
+        root_topic,
+        tier=tier,
+        selected_subjects=selected_subjects,
+        include_years=include_years,
+        max_count=None,
+    )
     ollama_kws: list[str] = []
     if use_ollama and ai_client is not None:
         try:

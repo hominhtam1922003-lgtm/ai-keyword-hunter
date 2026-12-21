@@ -1,4 +1,4 @@
-"""AI Keyword Hunter Studio v59.0 — 4-Tab CustomTkinter Dark Mode Desktop Application."""
+"""AI Keyword Hunter Studio v59.0 — Zero-Lag, 100% Standalone (No Ollama Required) 4-Tab Desktop GUI."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import time
 import tkinter as tk
 from collections import OrderedDict, deque
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 import customtkinter as ctk
@@ -28,7 +28,6 @@ from src.config import (
     LOG_FILE,
     NUM_CTX_OPTIONS,
     ORIGINALS_DIR,
-    SCORING_PROFILES,
     load_settings,
     normalize_domain_list,
     normalize_score_threshold,
@@ -40,14 +39,14 @@ from src.debrander import debrand_pdf_pages, debrand_text
 from src.docx_parser import parse_docx_bytes
 from src.exam_splitter import crop_pdf_question_images, parse_page_range, split_exam_questions
 from src.hunter import HunterPipeline
-from src.io_utils import atomic_write_json, cleanup_stale_files, safe_windows_slug
+from src.io_utils import cleanup_stale_files, safe_windows_slug
 from src.keyword_researcher import EXAM_SUBJECTS, infer_subject_from_text, research_keywords
 from src.security import redact_secrets
 from src.studio_editor import EDIT_MODES, edit_draft_item, find_duplicate_draft_items
 from src.studio_exporters import export_studio_docx, export_studio_markdown_and_json, export_studio_pdf
 
 _PDF_LRU_MAX = 5
-_LOG_MAX_LINES = 1000
+_LOG_MAX_LINES = 800
 
 
 def _open_with_os(path: Path | str) -> None:
@@ -61,7 +60,7 @@ def _open_with_os(path: Path | str) -> None:
 
 
 class HunterApp(ctk.CTk):
-    """4-Tab Studio UI: Tìm & Tải Kho | Kho Tài Liệu Gốc | Soạn & Xuất Tài Liệu | Cài đặt & Chẩn đoán."""
+    """Zero-lag 4-tab Studio UI using 250ms memory-snapshot UI tick and native ttk.Treeview."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -70,7 +69,7 @@ class HunterApp(ctk.CTk):
 
         self.title(f"{APP_NAME} v{APP_VERSION}")
         self.geometry("1360x860")
-        self.minsize(1120, 720)
+        self.minsize(1100, 700)
 
         self.logger = setup_logging(LOG_FILE)
         cleanup_stale_files(IPC_DIR, max_age_seconds=600)
@@ -80,15 +79,18 @@ class HunterApp(ctk.CTk):
         self.worker_thread: threading.Thread | None = None
         self._closing = False
 
-        # Ring-buffer log flushed every 150ms (max 1000 lines)
+        # Lock-free / minimal-lock memory state polled by ONE 250ms UI timer (zero self.after flood!)
         self._log_queue: deque[str] = deque(maxlen=_LOG_MAX_LINES)
         self._log_lines_displayed: int = 0
-
-        # State across tabs
-        self._active_topic_group: str = ""
+        self._live_lock = threading.Lock()
+        self._live_ratio: float = 0.0
+        self._live_status_text: str = "Sẵn sàng (chế độ độc lập — không cần Ollama)."
+        self._live_dirty: bool = False
         self._kw_progress_text: str = "Từ khóa 0/0"
-        self._vault_rows: list[Any] = []
-        self._vault_check_vars: dict[str, ctk.BooleanVar] = {}
+
+        # Workspace state
+        self._active_topic_group: str = ""
+        self._vault_rows_by_iid: dict[str, Any] = {}
         self._current_vault_row: Any = None
         self._pdf_lru: OrderedDict[tuple[str, int, int], Any] = OrderedDict()
         self._pdf_page_num: int = 1
@@ -98,12 +100,12 @@ class HunterApp(ctk.CTk):
         self._last_exported_path: str = ""
 
         self._ensure_default_draft()
+        self._style_treeview()
         self._build_tabs()
         self._load_settings_into_ui()
-        self._refresh_stats()
         self._refresh_vault_list()
         self._refresh_draft_ui()
-        self.after(150, self._flush_log_ring)
+        self.after(250, self._ui_tick)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _ensure_default_draft(self) -> None:
@@ -112,6 +114,30 @@ class HunterApp(ctk.CTk):
             self._current_draft_id = str(drafts[0]["draft_id"])
         else:
             self._current_draft_id = self.db.create_draft(title="Bộ đề ôn tập mới")
+
+    def _style_treeview(self) -> None:
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "Studio.Treeview",
+            background="#1d1e22",
+            foreground="#e6e6e6",
+            fieldbackground="#1d1e22",
+            rowheight=26,
+            borderwidth=0,
+            font=("Segoe UI", 10),
+        )
+        style.configure(
+            "Studio.Treeview.Heading",
+            background="#2b2d34",
+            foreground="#ffffff",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+        )
+        style.map("Studio.Treeview", background=[("selected", "#2b5b84")])
 
     # ------------------------------------------------------------------ Layout
     def _build_tabs(self) -> None:
@@ -133,51 +159,57 @@ class HunterApp(ctk.CTk):
     # ------------------------------------------------------------------ TAB 1: Tìm & Tải Kho
     def _build_tab1_discover(self) -> None:
         t = self.tab1
-        t.grid_columnconfigure(0, weight=0, minsize=380)
+        t.grid_columnconfigure(0, weight=0, minsize=395)
         t.grid_columnconfigure(1, weight=1)
         t.grid_rowconfigure(0, weight=1)
 
-        left = ctk.CTkScrollableFrame(t, width=380)
+        left = ctk.CTkScrollableFrame(t, width=395)
         left.grid(row=0, column=0, sticky="nsew", padx=(4, 6), pady=4)
 
-        ctk.CTkLabel(left, text="Chủ đề gốc / Từ khóa / URL / RSS:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=8, pady=(8, 2))
+        ctk.CTkLabel(left, text="Chủ đề gốc / Từ khóa / URL / RSS (mỗi dòng 1 mục):", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=8, pady=(8, 2))
         self.txt_inputs = ctk.CTkTextbox(left, height=130)
         self.txt_inputs.pack(fill="x", padx=8, pady=(0, 6))
 
-        r_kw = ctk.CTkFrame(left, fg_color="transparent")
-        r_kw.pack(fill="x", padx=8, pady=(0, 4))
-        ctk.CTkButton(r_kw, text="Tự nghiên cứu (100+)", fg_color="#2b5b84", command=self._on_research_keywords).pack(side="left", fill="x", expand=True, padx=(0, 4))
-        self.opt_tier = ctk.CTkOptionMenu(r_kw, values=["Tầng 1+2", "Tầng 1 Core"], width=105)
+        # Smart keyword research row (subject filter + tier + count)
+        r_subj = ctk.CTkFrame(left, fg_color="transparent")
+        r_subj.pack(fill="x", padx=8, pady=(0, 4))
+        ctk.CTkLabel(r_subj, text="Môn:").pack(side="left", padx=(0, 4))
+        self.opt_research_subject = ctk.CTkOptionMenu(r_subj, values=["Tất cả môn"] + list(EXAM_SUBJECTS), width=120)
+        self.opt_research_subject.pack(side="left", padx=(0, 4))
+        self.opt_tier = ctk.CTkOptionMenu(r_subj, values=["Nhanh (Core)", "Đầy đủ (SGK)"], width=115)
+        self.opt_tier.set("Nhanh (Core)")
         self.opt_tier.pack(side="left", padx=(0, 4))
-        self.opt_research_limit = ctk.CTkOptionMenu(r_kw, values=["30", "80", "150", "Tất cả"], width=78)
-        self.opt_research_limit.set("150")
+        self.opt_research_limit = ctk.CTkOptionMenu(r_subj, values=["25", "50", "100", "Tất cả"], width=74)
+        self.opt_research_limit.set("25")
         self.opt_research_limit.pack(side="left")
 
-        self.chk_only_originals = ctk.CTkCheckBox(left, text="Chỉ tải tệp gốc (chưa cần Ollama)")
-        self.chk_only_originals.pack(anchor="w", padx=8, pady=2)
+        ctk.CTkButton(left, text="Tự sinh từ khóa thông minh (0ms)", fg_color="#2b5b84", command=self._on_research_keywords).pack(fill="x", padx=8, pady=(0, 6))
+
         self.chk_prefer_assets = ctk.CTkCheckBox(left, text="Ưu tiên tải PDF/DOCX gốc (Asset Resolver)")
         self.chk_prefer_assets.pack(anchor="w", padx=8, pady=2)
         self.chk_strict_topic_guard = ctk.CTkCheckBox(left, text="Lọc cứng đúng lớp / học kì / tiếng Việt")
         self.chk_strict_topic_guard.select()
         self.chk_strict_topic_guard.pack(anchor="w", padx=8, pady=2)
-        self.chk_research_ollama = ctk.CTkCheckBox(left, text="Mở rộng ngách bằng Ollama (Tầng 3)")
-        self.chk_research_ollama.pack(anchor="w", padx=8, pady=(2, 6))
 
         r_mode = ctk.CTkFrame(left, fg_color="transparent")
-        r_mode.pack(fill="x", padx=8, pady=2)
-        self.opt_mode = ctk.CTkOptionMenu(r_mode, values=["Cả hai", "PDF", "Web"], width=110)
-        self.opt_mode.pack(side="left", padx=(0, 4))
-        self.opt_provider = ctk.CTkOptionMenu(r_mode, values=["DDGS", "SearXNG"], width=110)
-        self.opt_provider.pack(side="left", padx=(0, 4))
-        self.opt_profile = ctk.CTkOptionMenu(r_mode, values=list(SCORING_PROFILES.keys()))
-        self.opt_profile.pack(side="left", fill="x", expand=True)
+        r_mode.pack(fill="x", padx=8, pady=(6, 4))
+        ctk.CTkLabel(r_mode, text="Loại:").pack(side="left", padx=(0, 4))
+        self.opt_mode = ctk.CTkOptionMenu(r_mode, values=["Cả hai", "PDF", "Web"], width=95)
+        self.opt_mode.pack(side="left", padx=(0, 6))
+        ctk.CTkLabel(r_mode, text="Nguồn:").pack(side="left", padx=(0, 4))
+        self.opt_provider = ctk.CTkOptionMenu(r_mode, values=["DDGS", "SearXNG"], width=100)
+        self.opt_provider.pack(side="left")
 
-        self.chk_robots = ctk.CTkCheckBox(left, text="Tôn trọng robots.txt (fail-open khi timeout)")
-        self.chk_robots.pack(anchor="w", padx=8, pady=(6, 4))
+        ctk.CTkButton(left, text="Nhập file từ máy (.pdf / .docx / .txt / .md)", command=self._on_import_local_files).pack(fill="x", padx=8, pady=(8, 6))
+        ctk.CTkLabel(
+            left,
+            text="Chạy 100% độc lập (không cần Ollama): chấm điểm\ntự động 0ms + tải song song 10 luồng cực nhẹ RAM.",
+            text_color="#9aa5b1",
+            justify="left",
+            font=ctk.CTkFont(size=11),
+        ).pack(anchor="w", padx=8, pady=(4, 8))
 
-        ctk.CTkButton(left, text="Nhập file từ máy (.pdf / .docx / .txt / .md)", command=self._on_import_local_files).pack(fill="x", padx=8, pady=(4, 8))
-
-        # Right panel: controls + progress + real-time ring-buffer log
+        # Right panel: controls + progress + ring-buffer log
         right = ctk.CTkFrame(t)
         right.grid(row=0, column=1, sticky="nsew", padx=(0, 4), pady=4)
         right.grid_columnconfigure(0, weight=1)
@@ -188,7 +220,7 @@ class HunterApp(ctk.CTk):
         ctk.CTkButton(bar, text="Bắt đầu tải", fg_color="#1f7a3e", command=self._on_start).pack(side="left", padx=4, pady=6)
         ctk.CTkButton(bar, text="Tiếp tục / Thử lại", command=self._on_resume_retry).pack(side="left", padx=4, pady=6)
         ctk.CTkButton(bar, text="Dừng an toàn", fg_color="#9e2a2b", command=self._on_stop).pack(side="left", padx=4, pady=6)
-        ctk.CTkButton(bar, text="Xuất CSV", width=88, command=self._on_export_csv).pack(side="left", padx=4, pady=6)
+        ctk.CTkButton(bar, text="Xuất CSV", width=84, command=self._on_export_csv).pack(side="left", padx=4, pady=6)
         ctk.CTkButton(bar, text="Mở Kho gốc", width=95, command=lambda: _open_with_os(ORIGINALS_DIR)).pack(side="left", padx=4, pady=6)
         ctk.CTkButton(bar, text="Mở Exports", width=95, command=lambda: _open_with_os(EXPORTS_DIR)).pack(side="left", padx=4, pady=6)
 
@@ -198,43 +230,60 @@ class HunterApp(ctk.CTk):
         self.progress = ctk.CTkProgressBar(prog)
         self.progress.set(0.0)
         self.progress.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
-        self.lbl_stats = ctk.CTkLabel(prog, text="Sẵn sàng.", anchor="w", justify="left")
+        self.lbl_stats = ctk.CTkLabel(prog, text=self._live_status_text, anchor="w", justify="left")
         self.lbl_stats.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 6))
 
         self.txt_log = ctk.CTkTextbox(right, font=ctk.CTkFont(family="Consolas", size=12))
         self.txt_log.grid(row=2, column=0, sticky="nsew", padx=6, pady=(4, 6))
 
-    # ------------------------------------------------------------------ TAB 2: Kho Tài Liệu Gốc (Split Viewer)
+    # ------------------------------------------------------------------ TAB 2: Kho Tài Liệu Gốc (Fast Treeview + Split Viewer)
     def _build_tab2_vault(self) -> None:
         t = self.tab2
-        t.grid_columnconfigure(0, weight=0, minsize=460)
+        t.grid_columnconfigure(0, weight=0, minsize=500)
         t.grid_columnconfigure(1, weight=1)
         t.grid_rowconfigure(0, weight=1)
 
-        # Left side: Filters + Checkbox vault list + Batch actions
-        left = ctk.CTkFrame(t, width=460)
+        left = ctk.CTkFrame(t, width=500)
         left.grid(row=0, column=0, sticky="nsew", padx=(4, 6), pady=4)
         left.grid_columnconfigure(0, weight=1)
         left.grid_rowconfigure(2, weight=1)
 
         flt = ctk.CTkFrame(left)
         flt.grid(row=0, column=0, sticky="ew", padx=6, pady=(6, 4))
-        self.opt_v_subject = ctk.CTkOptionMenu(flt, values=["Tất cả"] + list(EXAM_SUBJECTS), width=110)
+        self.opt_v_subject = ctk.CTkOptionMenu(flt, values=["Tất cả"] + list(EXAM_SUBJECTS), width=105)
         self.opt_v_subject.pack(side="left", padx=3, pady=4)
-        self.opt_v_ext = ctk.CTkOptionMenu(flt, values=["Tất cả", "pdf", "docx", "html", "txt", "md"], width=86)
+        self.opt_v_ext = ctk.CTkOptionMenu(flt, values=["Tất cả", "pdf", "docx", "html", "txt", "md"], width=82)
         self.opt_v_ext.pack(side="left", padx=3, pady=4)
         self.ent_v_search = ctk.CTkEntry(flt, placeholder_text="Tìm tiêu đề/chủ đề...")
         self.ent_v_search.pack(side="left", fill="x", expand=True, padx=3, pady=4)
-        ctk.CTkButton(flt, text="Lọc", width=54, command=self._refresh_vault_list).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(flt, text="Lọc", width=52, command=self._refresh_vault_list).pack(side="left", padx=3, pady=4)
 
         act = ctk.CTkFrame(left)
         act.grid(row=1, column=0, sticky="ew", padx=6, pady=2)
-        ctk.CTkButton(act, text="Chọn tất cả", width=92, command=self._vault_select_all).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(act, text="+ Đưa đã tick vào Giỏ", fg_color="#1f7a3e", command=self._vault_add_checked_to_draft).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(act, text="Chọn tất cả", width=88, command=self._vault_select_all).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(act, text="+ Đưa đã chọn vào Giỏ", fg_color="#1f7a3e", command=self._vault_add_checked_to_draft).pack(side="left", padx=3, pady=4)
         ctk.CTkButton(act, text="Xóa đã chọn", width=90, fg_color="#9e2a2b", command=self._vault_delete_selected).pack(side="left", padx=3, pady=4)
 
-        self.scroll_vault = ctk.CTkScrollableFrame(left)
-        self.scroll_vault.grid(row=2, column=0, sticky="nsew", padx=6, pady=(4, 6))
+        tree_frame = ctk.CTkFrame(left)
+        tree_frame.grid(row=2, column=0, sticky="nsew", padx=6, pady=(4, 6))
+        tree_frame.grid_columnconfigure(0, weight=1)
+        tree_frame.grid_rowconfigure(0, weight=1)
+
+        cols = ("ext", "score", "subj", "title")
+        self.tree_vault = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="extended", style="Studio.Treeview")
+        self.tree_vault.heading("ext", text="Loại")
+        self.tree_vault.heading("score", text="Điểm")
+        self.tree_vault.heading("subj", text="Môn")
+        self.tree_vault.heading("title", text="Tiêu đề / Nguồn")
+        self.tree_vault.column("ext", width=58, anchor="center", stretch=False)
+        self.tree_vault.column("score", width=52, anchor="center", stretch=False)
+        self.tree_vault.column("subj", width=78, anchor="w", stretch=False)
+        self.tree_vault.column("title", width=290, anchor="w", stretch=True)
+        ysb = ttk.Scrollbar(tree_frame, orient="vertical", command=self.tree_vault.yview)
+        self.tree_vault.configure(yscrollcommand=ysb.set)
+        self.tree_vault.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.tree_vault.bind("<<TreeviewSelect>>", self._on_tree_vault_select)
 
         # Right side: Lazy PDF Viewer (LRU=5) + Zoom + Split GDPT 2018
         right = ctk.CTkFrame(t)
@@ -264,7 +313,7 @@ class HunterApp(ctk.CTk):
 
         self.viewer_container = ctk.CTkScrollableFrame(right)
         self.viewer_container.grid(row=2, column=0, sticky="nsew", padx=6, pady=(4, 6))
-        self.lbl_pdf_canvas = ctk.CTkLabel(self.viewer_container, text="Chọn 1 tài liệu ở cột trái để xem trước.", anchor="nw", justify="left")
+        self.lbl_pdf_canvas = ctk.CTkLabel(self.viewer_container, text="Chọn 1 tài liệu ở bảng bên trái để xem trước (Ctrl/Shift chọn nhiều).", anchor="nw", justify="left")
         self.lbl_pdf_canvas.pack(fill="both", expand=True, padx=6, pady=6)
         self.txt_vault_raw = ctk.CTkTextbox(self.viewer_container, height=480, font=ctk.CTkFont(family="Consolas", size=11))
 
@@ -287,7 +336,6 @@ class HunterApp(ctk.CTk):
         ctk.CTkButton(top, text="Xuất MD/JSON", width=105, command=self._on_export_studio_md_json).pack(side="left", padx=4, pady=6)
         ctk.CTkButton(top, text="Mở file vừa xuất", width=120, command=self._on_open_last_export).pack(side="left", padx=4, pady=6)
 
-        # Left: Draft items queue
         left = ctk.CTkFrame(t)
         left.grid(row=1, column=0, sticky="nsew", padx=(6, 4), pady=(0, 6))
         left.grid_columnconfigure(0, weight=1)
@@ -295,18 +343,18 @@ class HunterApp(ctk.CTk):
 
         ibar = ctk.CTkFrame(left)
         ibar.grid(row=0, column=0, sticky="ew", padx=6, pady=4)
-        ctk.CTkButton(ibar, text="▲ Lên", width=66, command=lambda: self._move_selected_draft_item(-1)).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(ibar, text="▼ Xuống", width=76, command=lambda: self._move_selected_draft_item(1)).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(ibar, text="Xóa câu", width=74, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=3, pady=4)
-        self.opt_edit_mode = ctk.CTkOptionMenu(ibar, values=list(EDIT_MODES.values()), width=215)
+        ctk.CTkButton(ibar, text="▲ Lên", width=64, command=lambda: self._move_selected_draft_item(-1)).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="▼ Xuống", width=72, command=lambda: self._move_selected_draft_item(1)).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="Xóa câu", width=72, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=3, pady=4)
+        self.opt_edit_mode = ctk.CTkOptionMenu(ibar, values=list(EDIT_MODES.values()), width=210)
+        self.opt_edit_mode.set(EDIT_MODES["CLEAN_0_AI"])
         self.opt_edit_mode.pack(side="left", padx=4, pady=4)
-        ctk.CTkButton(ibar, text="Biên tập câu", width=95, command=self._on_apply_edit_mode).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="Làm sạch / Biên tập", width=120, command=self._on_apply_edit_mode).pack(side="left", padx=3, pady=4)
 
         self.lst_draft_items = tk.Listbox(left, bg="#1d1e22", fg="#e6e6e6", selectbackground="#2b5b84", font=("Consolas", 10))
         self.lst_draft_items.grid(row=1, column=0, sticky="nsew", padx=6, pady=(2, 6))
         self.lst_draft_items.bind("<<ListboxSelect>>", self._on_select_draft_item)
 
-        # Right: Branding + selected item editor + Diff preview
         right = ctk.CTkScrollableFrame(t)
         right.grid(row=1, column=1, sticky="nsew", padx=(4, 6), pady=(0, 6))
 
@@ -349,59 +397,63 @@ class HunterApp(ctk.CTk):
         t = ctk.CTkScrollableFrame(self.tab4)
         t.pack(fill="both", expand=True, padx=6, pady=6)
 
-        ctk.CTkLabel(t, text="Cấu hình Ollama & Ngưỡng điểm (thang 1–10):", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=10, pady=(8, 4))
+        ctk.CTkLabel(t, text="Chấm điểm cục bộ (0ms, không cần Ollama) & Bộ lọc mạng:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=10, pady=(8, 4))
         r1 = ctk.CTkFrame(t, fg_color="transparent")
         r1.pack(fill="x", padx=10, pady=2)
-        self.ent_model = ctk.CTkEntry(r1, placeholder_text="qwen2.5:7b", width=180)
-        self.ent_model.pack(side="left", padx=(0, 6))
-        self.opt_ctx = ctk.CTkOptionMenu(r1, values=[str(x) for x in NUM_CTX_OPTIONS], width=90)
-        self.opt_ctx.pack(side="left", padx=(0, 6))
-        ctk.CTkLabel(r1, text="Ngưỡng (1-10):").pack(side="left", padx=(4, 2))
+        ctk.CTkLabel(r1, text="Ngưỡng duyệt (1-10):").pack(side="left", padx=(0, 4))
         self.ent_threshold = ctk.CTkEntry(r1, width=64)
-        self.ent_threshold.pack(side="left", padx=(0, 6))
-        ctk.CTkLabel(r1, text="max_age_days:").pack(side="left", padx=(4, 2))
+        self.ent_threshold.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(r1, text="max_age_days:").pack(side="left", padx=(4, 4))
         self.ent_max_age = ctk.CTkEntry(r1, width=64)
-        self.ent_max_age.pack(side="left", padx=(0, 6))
-        ctk.CTkLabel(r1, text="TTL (ngày):").pack(side="left", padx=(4, 2))
+        self.ent_max_age.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(r1, text="TTL (ngày):").pack(side="left", padx=(4, 4))
         self.ent_ttl = ctk.CTkEntry(r1, width=64)
-        self.ent_ttl.pack(side="left")
-
-        r2 = ctk.CTkFrame(t, fg_color="transparent")
-        r2.pack(fill="x", padx=10, pady=4)
-        self.ent_searxng = ctk.CTkEntry(r2, placeholder_text="URL SearXNG (nếu chọn SearXNG)", width=280)
+        self.ent_ttl.pack(side="left", padx=(0, 8))
+        self.ent_searxng = ctk.CTkEntry(r1, placeholder_text="URL SearXNG (nếu dùng SearXNG)", width=250)
         self.ent_searxng.pack(side="left", padx=(0, 6))
-        ctk.CTkButton(r2, text="Kiểm tra Ollama", width=130, command=self._on_check_ollama).pack(side="left", padx=4)
-        ctk.CTkButton(r2, text="Benchmark nhanh", width=130, command=self._on_benchmark_model).pack(side="left", padx=4)
-        ctk.CTkButton(r2, text="Export chẩn đoán ẩn danh", width=180, command=self._on_export_diagnostics).pack(side="left", padx=4)
+        ctk.CTkButton(r1, text="Export chẩn đoán ẩn danh", width=180, command=self._on_export_diagnostics).pack(side="left")
 
+        self.chk_robots = ctk.CTkCheckBox(t, text="Tôn trọng robots.txt (Tắt mặc định để tải được file PDF công khai trên toanmath/vndoc)")
+        self.chk_robots.pack(anchor="w", padx=10, pady=(8, 2))
         self.chk_strict_ssrf = ctk.CTkCheckBox(
             t,
             text="Bật Strict IP Pinning (Tắt = Standard Safe Mode khuyên dùng cho VPN/Proxy/NAT64)",
             command=self._on_ssrf_toggle_warn,
         )
-        self.chk_strict_ssrf.pack(anchor="w", padx=10, pady=(10, 2))
+        self.chk_strict_ssrf.pack(anchor="w", padx=10, pady=(2, 2))
         self.lbl_ssrf_warn = ctk.CTkLabel(t, text="", text_color="#ff9f1c", anchor="w")
         self.lbl_ssrf_warn.pack(anchor="w", padx=10, pady=(0, 6))
 
-        ctk.CTkLabel(t, text="blocked_domains (mỗi dòng 1 domain):").pack(anchor="w", padx=10, pady=(4, 2))
+        ctk.CTkLabel(t, text="blocked_domains (mỗi dòng 1 domain — đã chặn sẵn trang paywall/Cloudflare rác):").pack(anchor="w", padx=10, pady=(4, 2))
         self.txt_blocked = ctk.CTkTextbox(t, height=90)
         self.txt_blocked.pack(fill="x", padx=10, pady=(0, 6))
 
         ctk.CTkLabel(t, text="allowed_domains (trống = không giới hạn):").pack(anchor="w", padx=10, pady=(2, 2))
-        self.txt_allowed = ctk.CTkTextbox(t, height=70)
+        self.txt_allowed = ctk.CTkTextbox(t, height=65)
         self.txt_allowed.pack(fill="x", padx=10, pady=(0, 6))
 
-        ctk.CTkLabel(t, text="trusted_suffixes:").pack(anchor="w", padx=10, pady=(2, 2))
-        self.txt_trusted = ctk.CTkTextbox(t, height=70)
+        ctk.CTkLabel(t, text="trusted_suffixes (cộng điểm uy tín khi chấm cục bộ):").pack(anchor="w", padx=10, pady=(2, 2))
+        self.txt_trusted = ctk.CTkTextbox(t, height=65)
         self.txt_trusted.pack(fill="x", padx=10, pady=(0, 8))
 
-        ctk.CTkButton(t, text="Lưu cấu hình & Chính sách", fg_color="#1f7a3e", command=self._save_ui_settings).pack(anchor="w", padx=10, pady=(0, 10))
+        # Optional Ollama section (OFF by default)
+        ctk.CTkLabel(t, text="Ollama (Tùy chọn nâng cao — bỏ qua hoàn toàn nếu máy không cài Ollama):", font=ctk.CTkFont(weight="bold")).pack(anchor="w", padx=10, pady=(6, 2))
+        r_ol = ctk.CTkFrame(t, fg_color="transparent")
+        r_ol.pack(fill="x", padx=10, pady=2)
+        self.chk_use_ollama = ctk.CTkCheckBox(r_ol, text="Dùng Ollama chấm điểm AI")
+        self.chk_use_ollama.pack(side="left", padx=(0, 8))
+        self.ent_model = ctk.CTkEntry(r_ol, placeholder_text="qwen2.5:7b", width=150)
+        self.ent_model.pack(side="left", padx=(0, 6))
+        self.opt_ctx = ctk.CTkOptionMenu(r_ol, values=[str(x) for x in NUM_CTX_OPTIONS], width=85)
+        self.opt_ctx.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(r_ol, text="Kiểm tra Ollama", width=120, command=self._on_check_ollama).pack(side="left", padx=4)
+
+        ctk.CTkButton(t, text="Lưu cấu hình & Chính sách", fg_color="#1f7a3e", command=self._save_ui_settings).pack(anchor="w", padx=10, pady=(10, 10))
 
     # ------------------------------------------------------------------ Settings Sync
     def _load_settings_into_ui(self) -> None:
         s = self.settings
         self.opt_mode.set(str(s.get("search_mode", "Cả hai")))
-        self.opt_profile.set(str(s.get("profile", "Tổng quát")))
         self.opt_provider.set(str(s.get("provider", "DDGS")))
         self.ent_searxng.insert(0, str(s.get("searxng_url", "")))
         self.ent_model.insert(0, str(s.get("model", "qwen2.5:7b")))
@@ -410,14 +462,14 @@ class HunterApp(ctk.CTk):
         self.ent_max_age.insert(0, str(s.get("max_age_days", 0)))
         self.ent_ttl.insert(0, str(s.get("content_ttl_days", 30)))
 
-        if s.get("only_download_originals", True):
-            self.chk_only_originals.select()
         if s.get("prefer_assets", True):
             self.chk_prefer_assets.select()
-        if s.get("respect_robots", True):
+        if s.get("respect_robots", False):
             self.chk_robots.select()
         if s.get("strict_ssrf_pinning", False):
             self.chk_strict_ssrf.select()
+        if s.get("use_ollama_scoring", False):
+            self.chk_use_ollama.select()
         self._on_ssrf_toggle_warn()
 
         self.txt_blocked.insert("1.0", "\n".join(s.get("blocked_domains", [])))
@@ -427,7 +479,6 @@ class HunterApp(ctk.CTk):
     def _collect_settings_from_ui(self) -> dict[str, Any]:
         s = dict(self.settings)
         s["search_mode"] = self.opt_mode.get()
-        s["profile"] = self.opt_profile.get()
         s["provider"] = self.opt_provider.get()
         s["searxng_url"] = self.ent_searxng.get().strip()
         s["model"] = self.ent_model.get().strip() or "qwen2.5:7b"
@@ -435,10 +486,10 @@ class HunterApp(ctk.CTk):
         s["score_threshold"] = normalize_score_threshold(self.ent_threshold.get() or 6.5)
         s["max_age_days"] = int(self.ent_max_age.get() or 0)
         s["content_ttl_days"] = int(self.ent_ttl.get() or 30)
-        s["only_download_originals"] = bool(self.chk_only_originals.get())
         s["prefer_assets"] = bool(self.chk_prefer_assets.get())
         s["respect_robots"] = bool(self.chk_robots.get())
         s["strict_ssrf_pinning"] = bool(self.chk_strict_ssrf.get())
+        s["use_ollama_scoring"] = bool(self.chk_use_ollama.get())
         s["blocked_domains"] = normalize_domain_list(self.txt_blocked.get("1.0", "end"))
         s["allowed_domains"] = normalize_domain_list(self.txt_allowed.get("1.0", "end"))
         s["trusted_suffixes"] = normalize_domain_list(self.txt_trusted.get("1.0", "end"))
@@ -456,13 +507,20 @@ class HunterApp(ctk.CTk):
         if bool(self.chk_strict_ssrf.get()):
             self.lbl_ssrf_warn.configure(text="Strict IP Pinning ON (tắt nếu VPN/AdGuard DNS trả fake-IP 198.18.x.x).")
         else:
-            self.lbl_ssrf_warn.configure(text="Standard Safe Mode: chặn localhost/private/metadata/cổng lạ/gzip-bomb; OS/VPN xử lý DNS & TLS chuẩn.")
+            self.lbl_ssrf_warn.configure(text="Standard Safe Mode: chặn localhost/private/metadata/cổng lạ/gzip-bomb; DNS & TLS xử lý mượt.")
 
-    # ------------------------------------------------------------------ Ring-buffer Logging
+    # ------------------------------------------------------------------ Single 250ms UI Tick (Zero Freeze)
     def _append_log(self, msg: str) -> None:
         self._log_queue.append(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
 
-    def _flush_log_ring(self) -> None:
+    def _set_live_status(self, ratio: float | None, text: str) -> None:
+        with self._live_lock:
+            if ratio is not None:
+                self._live_ratio = max(0.0, min(1.0, float(ratio)))
+            self._live_status_text = text
+            self._live_dirty = True
+
+    def _ui_tick(self) -> None:
         if self._closing:
             return
         if self._log_queue:
@@ -476,12 +534,17 @@ class HunterApp(ctk.CTk):
                 self.txt_log.delete("1.0", f"{excess + 1}.0")
                 self._log_lines_displayed = _LOG_MAX_LINES
             self.txt_log.see("end")
-        self.after(150, self._flush_log_ring)
 
-    def _refresh_stats(self) -> None:
-        counts = self.db.get_status_counts()
-        summary = " | ".join(f"{k}:{v}" for k, v in sorted(counts.items())) or "Kho trống"
-        self.lbl_stats.configure(text=f"{self._kw_progress_text} | {summary}")
+        with self._live_lock:
+            dirty = self._live_dirty
+            ratio = self._live_ratio
+            txt = self._live_status_text
+            self._live_dirty = False
+        if dirty:
+            self.progress.set(ratio)
+            self.lbl_stats.configure(text=txt)
+
+        self.after(250, self._ui_tick)
 
     def _run_bg(self, target: Any) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
@@ -511,30 +574,29 @@ class HunterApp(ctk.CTk):
         self._save_ui_settings()
         raw_lines = [ln.strip() for ln in self.txt_inputs.get("1.0", "end").splitlines() if ln.strip() and not ln.strip().lower().startswith(("http://", "https://"))]
         if not raw_lines:
-            messagebox.showwarning("Thiếu chủ đề gốc", "Nhập 1 chủ đề gốc (VD: 'ôn thi học kì 1 lớp 10').")
+            messagebox.showwarning("Thiếu chủ đề gốc", "Nhập 1 chủ đề gốc (VD: 'ôn thi học kì 1 lớp 10' hoặc 'ôn thi tốt nghiệp THPT lớp 12').")
             return
         root_topic = raw_lines[0]
-        tier = "core" if self.opt_tier.get() == "Tầng 1 Core" else "all"
+        subj_pick = self.opt_research_subject.get()
+        selected_subjects = None if subj_pick == "Tất cả môn" else [subj_pick]
+        tier = "core" if self.opt_tier.get() == "Nhanh (Core)" else "all"
         lim_s = self.opt_research_limit.get()
         max_count = None if lim_s == "Tất cả" else int(lim_s)
-        use_ollama = bool(self.chk_research_ollama.get())
 
-        def _job() -> None:
-            cli = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"]) if use_ollama else None
-            kws, meta = research_keywords(root_topic, tier=tier, max_count=max_count, use_ollama=use_ollama, ai_client=cli)
-            self._active_topic_group = root_topic
-            grp_s = ", ".join(f"{k}:{v}" for k, v in list((meta.get("groups") or {}).items())[:12])
-            self._append_log(f"[Nghiên cứu] '{root_topic}' -> {len(kws)} từ khóa (T1={meta.get('tier1_count',0)}, Ollama+{meta.get('ollama_added',0)}) | {grp_s}")
-
-            def _apply() -> None:
-                self.txt_inputs.delete("1.0", "end")
-                self.txt_inputs.insert("1.0", "\n".join(kws))
-                self._kw_progress_text = f"Từ khóa 0/{len(kws)}"
-                self._refresh_stats()
-
-            self.after(0, _apply)
-
-        self._run_bg(_job)
+        kws, meta = research_keywords(
+            root_topic,
+            tier=tier,
+            selected_subjects=selected_subjects,
+            max_count=max_count,
+            use_ollama=False,
+        )
+        self._active_topic_group = root_topic
+        grp_s = ", ".join(f"{k}:{v}" for k, v in list((meta.get("groups") or {}).items())[:12])
+        self._append_log(f"[Từ khóa thông minh] '{root_topic}' -> {len(kws)} từ khóa sạch ({grp_s})")
+        self.txt_inputs.delete("1.0", "end")
+        self.txt_inputs.insert("1.0", "\n".join(kws))
+        self._kw_progress_text = f"Từ khóa 0/{len(kws)}"
+        self._set_live_status(0.0, f"{self._kw_progress_text} | Sẵn sàng bấm Bắt đầu tải.")
 
     def _on_import_local_files(self) -> None:
         paths = filedialog.askopenfilenames(
@@ -555,7 +617,6 @@ class HunterApp(ctk.CTk):
             except Exception as exc:
                 self._append_log(f"[Nhập file] Lỗi {Path(p).name}: {exc}")
         self._append_log(f"[Nhập file] Đã nhập {imp_ok} tệp vào ./data/originals/ (bỏ qua {dups} trùng SHA-256).")
-        self._refresh_stats()
         self._refresh_vault_list()
 
     def _start_pipeline(self, resume_only: bool, include_failed: bool) -> None:
@@ -565,39 +626,33 @@ class HunterApp(ctk.CTk):
             messagebox.showwarning("Thiếu đầu vào", "Nhập ít nhất 1 chủ đề/từ khóa, URL hoặc RSS.")
             return
 
-        skip_ai = bool(self.chk_only_originals.get())
+        # 100% standalone by default — only use Ollama if user explicitly enabled it in Tab 4
+        skip_ai = not bool(self.settings.get("use_ollama_scoring", False))
         if not skip_ai:
-            chk = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"]).check_ollama(timeout=3)
+            chk = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"]).check_ollama(timeout=2)
             if not chk.get("ok"):
-                if not messagebox.askyesno("Ollama chưa bật", f"Ollama offline ({chk.get('error')}). Chuyển sang Chỉ tải tệp gốc?"):
-                    return
                 skip_ai = True
-        else:
-            self._append_log("Chế độ Chỉ tải tệp gốc -> lưu trực tiếp vào ./data/originals/ (không cần Ollama).")
+                self._append_log("Ollama chưa bật -> tự chuyển sang chấm điểm cục bộ 0ms.")
 
-        max_per_kw = 4 if len(keywords) >= 50 else 8
+        max_per_kw = 4 if len(keywords) >= 40 else 6
         topic_group = self._active_topic_group or (keywords[0] if keywords else "manual")
         strict_guard = bool(self.chk_strict_topic_guard.get())
+        self._kw_progress_text = f"Từ khóa 0/{len(keywords)}"
+        self._set_live_status(0.0, f"{self._kw_progress_text} | Đang tìm & tải song song 10 luồng...")
 
         def _kw_prog(idx: int, total: int, _kw: str) -> None:
+            # Memory-only update — zero SQLite query on UI thread!
             self._kw_progress_text = f"Từ khóa {idx}/{total}"
-            self.after(0, self._refresh_stats)
 
         def _prog(ratio: float, st: dict[str, Any]) -> None:
-            self.after(
-                0,
-                lambda: (
-                    self.progress.set(ratio),
-                    self.lbl_stats.configure(
-                        text=(
-                            f"{self._kw_progress_text} | {st.get('urls_per_min', 0.0):.0f} URL/phút | "
-                            f"PDF:{st.get('pdf_count',0)} · DOCX:{st.get('docx_count',0)} · "
-                            f"Web:{st.get('web_count',0)} | Lỗi:{st.get('failed',0)+st.get('security_blocked',0)} | "
-                            f"Asset+{st.get('asset_harvest_count',0)} | DUP:{st.get('duplicate',0)}"
-                        )
-                    ),
-                ),
+            # Memory-only update — polled gently at 250ms by _ui_tick()
+            text = (
+                f"{self._kw_progress_text} | {st.get('urls_per_min', 0.0):.0f} URL/phút | "
+                f"Đạt:{st.get('approved',0)} · PDF:{st.get('pdf_count',0)} · DOCX:{st.get('docx_count',0)} · "
+                f"Web:{st.get('web_count',0)} | Lỗi:{st.get('failed',0)+st.get('security_blocked',0)} | "
+                f"Asset+{st.get('asset_harvest_count',0)}"
             )
+            self._set_live_status(ratio, text)
 
         def _job() -> None:
             self.pipeline = HunterPipeline(self.db, self.settings, log_fn=self._append_log, progress_fn=_prog)
@@ -614,12 +669,14 @@ class HunterApp(ctk.CTk):
                     strict_topic_guard_enabled=strict_guard,
                     keyword_progress_fn=_kw_prog,
                 )
-                self._append_log(f"Hoàn tất phiên #{tel['run_id']} ({tel['duration_s']}s) | mới={tel['discovered_new']}")
+                self._append_log(
+                    f"Hoàn tất phiên #{tel['run_id']} ({tel['duration_s']}s, {tel.get('urls_per_min', 0)} URL/phút) | mới={tel['discovered_new']}"
+                )
             except Exception as exc:
                 self._append_log(f"Lỗi phiên chạy: {type(exc).__name__}: {exc}")
             finally:
                 self.pipeline = None
-                self.after(0, lambda: (self._refresh_stats(), self._refresh_vault_list()))
+                self.after(0, self._refresh_vault_list)
 
         self._run_bg(_job)
 
@@ -639,54 +696,44 @@ class HunterApp(ctk.CTk):
         self.db.export_to_csv(out)
         self._append_log(f"Đã xuất CSV: {out}")
 
-    # ------------------------------------------------------------------ TAB 2: Vault & Split Viewer (PDF Lazy LRU=5)
+    # ------------------------------------------------------------------ TAB 2: Fast Treeview Vault & Split Viewer
     def _refresh_vault_list(self) -> None:
-        for child in self.scroll_vault.winfo_children():
-            child.destroy()
-        self._vault_check_vars.clear()
-        self._vault_rows = self.db.list_vault_documents(
+        for item in self.tree_vault.get_children():
+            self.tree_vault.delete(item)
+        self._vault_rows_by_iid.clear()
+        rows = self.db.list_vault_documents(
             subject=self.opt_v_subject.get(),
             file_ext=self.opt_v_ext.get(),
             title_search=self.ent_v_search.get().strip(),
-            limit=300,
+            limit=500,
         )
-        if not self._vault_rows:
-            ctk.CTkLabel(self.scroll_vault, text="Chưa có tài liệu nào khớp bộ lọc.").pack(anchor="w", padx=8, pady=8)
-            return
-
-        for row in self._vault_rows:
-            url = str(row["url"])
-            var = ctk.BooleanVar(value=False)
-            self._vault_check_vars[url] = var
+        for idx, row in enumerate(rows):
+            iid = f"r_{idx}"
+            self._vault_rows_by_iid[iid] = row
             ext = (str(row["file_ext"] or row["source_type"] or "web")).upper()
-            pages = int(row["page_count"] or 0)
-            pri = "★" if int(row["is_primary_variant"] or 0) else "·"
-            subj = str(row["subject"] or "")
-            title = (str(row["title"] or "") or url)[:58]
-            label = f"{pri} [{ext} {pages}tr] {subj + ' | ' if subj else ''}{title}"
-
-            row_f = ctk.CTkFrame(self.scroll_vault, fg_color="transparent")
-            row_f.pack(fill="x", padx=2, pady=1)
-            ctk.CTkCheckBox(row_f, text="", variable=var, width=24).pack(side="left", padx=(2, 0))
-            ctk.CTkButton(
-                row_f,
-                text=label,
-                anchor="w",
-                fg_color="#252830",
-                hover_color="#31394a",
-                command=lambda r=row: self._select_vault_row(r),
-            ).pack(side="left", fill="x", expand=True, padx=2)
+            score = f"{float(row['ai_score'] or 0.0):.1f}"
+            subj = str(row["subject"] or "—")
+            pri = "★ " if int(row["is_primary_variant"] or 0) else ""
+            title = f"{pri}{str(row['title'] or row['url'])[:80]}"
+            self.tree_vault.insert("", "end", iid=iid, values=(ext, score, subj, title))
 
     def _vault_select_all(self) -> None:
-        any_unchecked = any(not v.get() for v in self._vault_check_vars.values())
-        for v in self._vault_check_vars.values():
-            v.set(any_unchecked)
+        all_ids = self.tree_vault.get_children()
+        if len(self.tree_vault.selection()) == len(all_ids):
+            self.tree_vault.selection_remove(all_ids)
+        else:
+            self.tree_vault.selection_set(all_ids)
 
-    def _select_vault_row(self, row: Any) -> None:
-        self._current_vault_row = row
-        self._pdf_page_num = 1
-        self._pdf_total_pages = max(1, int(row["page_count"] or 1))
-        self._render_current_vault_doc()
+    def _on_tree_vault_select(self, _evt: Any = None) -> None:
+        sel = self.tree_vault.selection()
+        if not sel:
+            return
+        row = self._vault_rows_by_iid.get(sel[0])
+        if row is not None:
+            self._current_vault_row = row
+            self._pdf_page_num = 1
+            self._pdf_total_pages = max(1, int(row["page_count"] or 1))
+            self._render_current_vault_doc()
 
     def _pdf_step_page(self, delta: int) -> None:
         if self._current_vault_row is None:
@@ -704,7 +751,6 @@ class HunterApp(ctk.CTk):
         ext = str(row["file_ext"] or "").lower()
         mode = self.opt_view_mode.get()
 
-        # Lazy PDF render with LRU=5 cache
         if mode == "Ảnh trang gốc" and ext == "pdf" and local_path and Path(local_path).exists():
             self.txt_vault_raw.pack_forget()
             self.lbl_pdf_canvas.pack(fill="both", expand=True, padx=6, pady=6)
@@ -739,7 +785,6 @@ class HunterApp(ctk.CTk):
             self.lbl_pdf_canvas.configure(image=ctk_img, text="")
             return
 
-        # Text / DOCX / Web preview
         self.lbl_pdf_canvas.pack_forget()
         self.txt_vault_raw.pack(fill="both", expand=True, padx=6, pady=6)
         self.lbl_pdf_page.configure(text=f"{ext.upper() or 'WEB'} ({self._pdf_total_pages} tr)")
@@ -752,7 +797,7 @@ class HunterApp(ctk.CTk):
         meta_hdr = (
             f"Tiêu đề: {row['title']}\nURL: {row['url']}\n"
             f"Tệp gốc: {local_path or '(chưa lưu file vật lý)'}\n"
-            f"Môn: {row['subject'] or 'n/a'} | Nhóm biến thể: {row['variant_group_id'] or 'n/a'} | OMML Math: {bool(row['has_omml_math'])}\n"
+            f"Điểm cục bộ: {row['ai_score']} ({row['ai_reason']}) | Môn: {row['subject'] or 'n/a'} | OMML Math: {bool(row['has_omml_math'])}\n"
             f"{'=' * 72}\n"
         )
         self.txt_vault_raw.delete("1.0", "end")
@@ -768,31 +813,26 @@ class HunterApp(ctk.CTk):
             messagebox.showinfo("Chưa có tệp vật lý", "Tài liệu này chưa có tệp gốc trong ./data/originals/.")
 
     def _vault_delete_selected(self) -> None:
-        checked = [u for u, v in self._vault_check_vars.items() if v.get()]
-        if not checked and self._current_vault_row is not None:
-            checked = [str(self._current_vault_row["url"])]
-        if not checked:
+        sel = self.tree_vault.selection()
+        rows = [self._vault_rows_by_iid[i] for i in sel if i in self._vault_rows_by_iid]
+        if not rows:
             return
-        if not messagebox.askyesno("Xóa khỏi Kho", f"Xóa vĩnh viễn {len(checked)} tài liệu (gồm cả tệp gốc & ảnh trích)?"):
+        if not messagebox.askyesno("Xóa khỏi Kho", f"Xóa vĩnh viễn {len(rows)} tài liệu (gồm cả tệp gốc & ảnh trích)?"):
             return
-        for u in checked:
-            self.db.delete_document_with_files(u)
+        for r in rows:
+            self.db.delete_document_with_files(str(r["url"]))
         self._current_vault_row = None
-        self._append_log(f"[Kho] Đã xóa {len(checked)} tài liệu khỏi DB & ./data/originals/.")
-        self._refresh_stats()
+        self._append_log(f"[Kho] Đã xóa {len(rows)} tài liệu khỏi DB & ./data/originals/.")
         self._refresh_vault_list()
 
     def _vault_add_checked_to_draft(self) -> None:
-        checked_urls = {u for u, v in self._vault_check_vars.items() if v.get()}
-        if not checked_urls:
-            messagebox.showinfo("Chưa chọn", "Hãy tick ít nhất 1 tài liệu ở cột trái.")
+        sel = self.tree_vault.selection()
+        rows = [self._vault_rows_by_iid[i] for i in sel if i in self._vault_rows_by_iid]
+        if not rows:
+            messagebox.showinfo("Chưa chọn", "Chọn ít nhất 1 dòng trong bảng (dùng Ctrl/Shift để chọn nhiều).")
             return
-        added = 0
-        for row in self._vault_rows:
-            if str(row["url"]) not in checked_urls:
-                continue
-            added += self._ingest_row_into_draft(row)
-        self._append_log(f"[Giỏ Soạn Thảo] Đã nạp {added} mục từ {len(checked_urls)} tài liệu.")
+        added = sum(self._ingest_row_into_draft(r) for r in rows)
+        self._append_log(f"[Giỏ Soạn Thảo] Đã nạp {added} mục từ {len(rows)} tài liệu.")
         self._refresh_draft_ui()
 
     def _vault_add_current_whole(self) -> None:
@@ -849,12 +889,12 @@ class HunterApp(ctk.CTk):
     def _on_split_questions_dialog(self) -> None:
         row = self._current_vault_row
         if row is None:
-            messagebox.showinfo("Chưa chọn tài liệu", "Chọn 1 tài liệu ở cột trái trước khi tách câu.")
+            messagebox.showinfo("Chưa chọn tài liệu", "Chọn 1 tài liệu ở bảng bên trái trước khi tách câu.")
             return
         text = self._extract_selected_pages_text(row)
         units = split_exam_questions(text)
         if not units:
-            messagebox.showinfo("Không thấy cấu trúc Câu 1..N", "Tài liệu không khớp mẫu 'Câu 1.' — bạn có thể dùng nút '+ Đưa nguyên bài vào Giỏ'.")
+            messagebox.showinfo("Không thấy cấu trúc Câu 1..N", "Tài liệu không khớp mẫu 'Câu 1.' — dùng nút '+ Đưa nguyên bài vào Giỏ'.")
             return
         doc_id = str(row["doc_id"] or "doc")
         lp = str(row["local_file_path"] or "")
@@ -1053,6 +1093,9 @@ class HunterApp(ctk.CTk):
             cli = None
             if mode_key != "CLEAN_0_AI":
                 cli = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"])
+                if not cli.check_ollama(timeout=2).get("ok"):
+                    self._append_log("[Biên tập] Không có Ollama -> tự dùng chế độ Làm sạch 0% AI.")
+                    cli = None
             res = edit_draft_item(dict(it), mode=mode_key, custom_remove_terms=terms, ai_client=cli)
             self.db.update_draft_item(str(it["item_id"]), edited_text=res["edited_text"], ai_status=res["ai_status"])
             self._append_log(f"[Biên tập:{mode_key}] status={res['ai_status']} warnings={res.get('warnings', [])}")
@@ -1100,23 +1143,13 @@ class HunterApp(ctk.CTk):
         else:
             _open_with_os(EXPORTS_DIR)
 
-    # ------------------------------------------------------------------ TAB 4: Ollama & Anonymized Diagnostics
+    # ------------------------------------------------------------------ TAB 4: Diagnostics & Optional Ollama
     def _on_check_ollama(self) -> None:
         self._save_ui_settings()
 
         def _job() -> None:
-            res = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"]).check_ollama()
+            res = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"]).check_ollama(timeout=3)
             self._append_log(f"[Ollama] ok={res.get('ok')} | models={res.get('models')} | err={res.get('error', '')}")
-
-        self._run_bg(_job)
-
-    def _on_benchmark_model(self) -> None:
-        self._save_ui_settings()
-
-        def _job() -> None:
-            cli = OllamaClient(self.settings["ollama_base_url"], self.settings["model"], self.settings["num_ctx"])
-            res = cli.benchmark_model()
-            self._append_log(f"[Benchmark] ok={res.get('ok')} | tok/s={res.get('tok_per_sec')} | spill={res.get('cpu_spill')}")
 
         self._run_bg(_job)
 
@@ -1142,17 +1175,13 @@ class HunterApp(ctk.CTk):
         out.write_text(anon, encoding="utf-8")
         self._append_log(f"[Chẩn đoán ẩn danh] Đã lưu: {out}")
 
-    # ------------------------------------------------------------------ Graceful Async Shutdown
+    # ------------------------------------------------------------------ Graceful Shutdown
     def _on_close(self) -> None:
         self._closing = True
         if self.pipeline is not None:
             self.pipeline.stop()
         if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.5)
-        try:
-            OllamaClient(self.settings.get("ollama_base_url", "http://localhost:11434"), self.settings.get("model", "qwen2.5:7b")).unload_model()
-        except Exception as exc:
-            self.logger.debug("unload_model on close skipped: %s", exc)
+            self.worker_thread.join(timeout=2.0)
         try:
             self.db.checkpoint_wal("TRUNCATE")
             self.db.close()

@@ -25,7 +25,7 @@ ALLOWED_SCHEMES = frozenset({"http", "https"})
 DEFAULT_ALLOWED_PORTS = frozenset({80, 443})
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 CSV_DANGEROUS_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-DEFAULT_MAX_DECOMPRESS_RATIO = 20
+DEFAULT_MAX_DECOMPRESS_RATIO = 50
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -440,9 +440,9 @@ def bounded_decompress(
         return b""
 
     raw_len = len(raw_bytes)
-    # Use at least 1MB headroom (capped by max_bytes) so legitimate tightly-gzipped HTML/JSON
-    # pages (ratio 20x-30x) never trigger false-positive DecompressionBombError.
-    max_allowed = min(max_bytes, max(raw_len * max_ratio, 1024 * 1024))
+    # Use at least 2MB headroom (capped by max_bytes) so tightly-gzipped VN exam HTML pages
+    # (e.g. khoahoc.vietjack.com ~59KB -> 1.3MB) never trigger false-positive DecompressionBombError.
+    max_allowed = min(max_bytes, max(raw_len * max_ratio, 2 * 1024 * 1024))
 
     if enc == "gzip":
         decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)

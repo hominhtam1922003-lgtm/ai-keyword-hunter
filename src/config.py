@@ -54,7 +54,7 @@ EMBED_MODEL_PREFIXES: dict[str, dict[str, str]] = {
 MAX_PDF_BYTES = 15 * 1024 * 1024
 MAX_HTML_BYTES = 6 * 1024 * 1024
 MAX_FEED_BYTES = 2 * 1024 * 1024
-MAX_DECOMPRESS_RATIO = 20
+MAX_DECOMPRESS_RATIO = 50
 MAX_PDF_PAGES = 15
 MAX_PDF_PIXELS_PER_PAGE = 4_000_000
 MAX_CHARS_PER_PDF_PAGE = 25000
@@ -63,14 +63,14 @@ ZLIB_THRESHOLD_CHARS = 8000
 MIN_FREE_DISK_BYTES = 512 * 1024 * 1024
 
 # Concurrency, timeouts & scheduling (all durations measured via time.monotonic())
-TASK_TIMEOUT_SECONDS = 25
+TASK_TIMEOUT_SECONDS = 20
 IPC_POLL_SECONDS = 0.15
 STALE_LEASE_SECONDS = 300
-DOMAIN_MIN_DELAY_SECONDS = 0.8
-MAX_DISCOVERY_WORKERS = 3
-MAX_FETCH_WORKERS = 8
-EXTRACTOR_POOL_WORKERS = 4
-PRODUCER_QUEUE_MAXSIZE = 16
+DOMAIN_MIN_DELAY_SECONDS = 0.45
+MAX_DISCOVERY_WORKERS = 4
+MAX_FETCH_WORKERS = 10
+EXTRACTOR_POOL_WORKERS = 1
+PRODUCER_QUEUE_MAXSIZE = 32
 MAX_HUB_OUTLINKS = 6
 MAX_CRAWL_DEPTH = 1
 DOMAIN_BREAKER_COOLDOWN_SECONDS = 120.0
@@ -127,11 +127,21 @@ DEFAULT_BLOCKED_DOMAINS: list[str] = [
     "lazada.vn",
     "instagram.com",
     "threads.net",
+    "studocu.vn",
+    "studocu.com",
+    "scribd.com",
+    "123docz.net",
 ]
 
 DEFAULT_TRUSTED_SUFFIXES: list[str] = [
     ".gov.vn",
     ".edu.vn",
+    "vietjack.com",
+    "vndoc.com",
+    "toanmath.com",
+    "loigiaihay.com",
+    "dethi.edu.vn",
+    "tailieuonthi.edu.vn",
     "readthedocs.io",
     "github.com",
 ]
@@ -151,11 +161,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "score_threshold": DEFAULT_SCORE_THRESHOLD,
     "max_age_days": DEFAULT_MAX_AGE_DAYS,
     "content_ttl_days": DEFAULT_CONTENT_TTL_DAYS,
-    "respect_robots": True,
+    "respect_robots": False,
     "query_expansion": False,
     "search_mode": "Cả hai",
     "export_template": "markdown_seo",
     "ocr_mode": "disabled",
+    "use_ollama_scoring": False,
     "blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
     "allowed_domains": [],
     "trusted_suffixes": list(DEFAULT_TRUSTED_SUFFIXES),

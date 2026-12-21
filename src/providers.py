@@ -43,11 +43,17 @@ def _infer_source_type(url: str) -> str:
 
 
 def _dedupe_items(items: list[DiscoveredItem], mode: str = "Cả hai") -> list[DiscoveredItem]:
+    from urllib.parse import urlparse
+
     seen: set[str] = set()
     out: list[DiscoveredItem] = []
     for item in items:
         canon = canonicalize_url(item.url)
         if not canon or canon in seen or not canon.startswith(("http://", "https://")):
+            continue
+        parsed = urlparse(canon)
+        # Drop broken/empty-host redirect URLs returned by search engines (e.g. https:///go/v1/...)
+        if not parsed.hostname or "." not in parsed.hostname:
             continue
         st = _infer_source_type(canon)
         if mode == "PDF" and st != "pdf":

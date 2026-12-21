@@ -24,6 +24,7 @@ from src.config import (
     DUPLICATE_COSINE_THRESHOLD,
     ENTITY_DIFF_JACCARD_MAX,
     EXTRACTOR_POOL_WORKERS,
+    IPC_DIR,
     MAX_CRAWL_DEPTH,
     MAX_DISCOVERY_WORKERS,
     MAX_FETCH_WORKERS,
@@ -36,11 +37,12 @@ from src.config import (
     SEARCH_BREAKER_THRESHOLD,
     SIMHASH_MAX_HAMMING,
     is_domain_allowed,
+    is_trusted_domain,
     normalize_score_threshold,
     save_settings,
 )
 from src.db import HunterDB, read_content
-from src.extractor import ExtractorPool
+from src.extractor import ExtractorPool, _handle_worker_request
 from src.io_utils import append_jsonl, has_enough_disk_space, keep_system_awake, utc_now_iso
 from src.keyword_researcher import AdaptiveSearchCooldown, infer_subject_from_text, strict_topic_guard
 from src.providers import RSSAndManualProvider, build_provider
@@ -292,8 +294,114 @@ def replay_filter(
     }
 
 
+class InProcessExtractor:
+    """Lightweight thread-safe in-process extractor (avoids 4x160MB PyInstaller subprocess spawns)."""
+
+    def __init__(self, stage_dir: Path | str = IPC_DIR) -> None:
+        self.stage_dir = Path(stage_dir)
+        self.stage_dir.mkdir(parents=True, exist_ok=True)
+
+    def extract(
+        self,
+        url: str,
+        keyword: str,
+        strict_pinning: bool = False,
+        source_type: str = "web",
+        timeout: int | None = None,
+        etag: str = "",
+        last_modified: str = "",
+        stop_event: threading.Event | None = None,
+        save_raw: bool = True,
+    ) -> dict[str, Any]:
+        import uuid
+
+        return _handle_worker_request(
+            {
+                "type": "extract",
+                "job_uuid": uuid.uuid4().hex,
+                "url": url,
+                "keyword": keyword,
+                "strict_pinning": bool(strict_pinning),
+                "source_type": source_type,
+                "etag": etag,
+                "last_modified": last_modified,
+                "raw_stage_dir": str(self.stage_dir) if save_raw else "",
+            }
+        )
+
+    def close(self) -> None:
+        return None
+
+
+def compute_local_quality_score(
+    *,
+    text: str,
+    title: str,
+    domain: str,
+    file_ext: str,
+    keyword: str,
+    settings: dict[str, Any],
+) -> tuple[float, dict[str, float], str]:
+    """0ms Ollama-free rule-based quality scorer on unified 0..10 scale."""
+    import re
+
+    low = (text or "").lower()
+    tlen = len(text or "")
+    ext = (file_ext or "html").lower()
+
+    # Relevance (0..10)
+    kw_toks = [t for t in re.findall(r"[0-9a-zA-ZÀ-ỹĐđ]+", (keyword or "").lower()) if len(t) >= 2]
+    hit_ratio = (sum(1 for t in kw_toks if t in low or t in (title or "").lower()) / max(1, len(kw_toks))) if kw_toks else 0.7
+    relevance = round(min(10.0, 4.0 + hit_ratio * 6.0), 2)
+
+    # Depth (0..10)
+    depth = 4.5
+    if tlen >= 5000:
+        depth += 3.0
+    elif tlen >= 1800:
+        depth += 2.0
+    elif tlen >= 600:
+        depth += 1.0
+    q_count = len(re.findall(r"(?m)^\s*(?:câu|cau|bài|bai)\s+\d{1,3}\s*[:.)\-]", low))
+    if q_count >= 5:
+        depth += 2.0
+    elif q_count >= 2:
+        depth += 1.0
+    if "|" in (text or "") or any(sym in (text or "") for sym in ("=", "→", "√", "≤", "≥")):
+        depth += 0.7
+    depth = round(min(10.0, depth), 2)
+
+    # Credibility (0..10)
+    credibility = 8.2 if is_trusted_domain(domain, settings) else 6.0
+    if ext == "docx":
+        credibility = min(10.0, credibility + 1.2)
+    elif ext == "pdf":
+        credibility = min(10.0, credibility + 1.0)
+    credibility = round(credibility, 2)
+
+    # Actionability (0..10)
+    actionability = 5.5
+    if ext in ("docx", "pdf"):
+        actionability += 2.0
+    if any(k in low for k in ("đáp án", "lời giải", "hướng dẫn giải", "hướng dẫn chấm")):
+        actionability += 2.0
+    if q_count >= 3:
+        actionability += 0.8
+    actionability = round(min(10.0, actionability), 2)
+
+    score = round(0.30 * relevance + 0.30 * depth + 0.20 * credibility + 0.20 * actionability, 2)
+    rubric = {
+        "relevance": relevance,
+        "depth": depth,
+        "credibility": credibility,
+        "actionability": actionability,
+    }
+    reason = f"LocalScore({ext.upper()}, {q_count} câu, {tlen}ch)"
+    return score, rubric, reason
+
+
 class HunterPipeline:
-    """Streaming Discovery (3 threads) -> Concurrent Fetch (8 threads, 4-worker ExtractorPool) -> GPU Consumer."""
+    """Streaming Discovery (4 threads) -> Fast In-Process Parallel Fetch (10 threads) -> 0ms Local Scorer / Optional GPU Consumer."""
 
     def __init__(
         self,
@@ -321,7 +429,8 @@ class HunterPipeline:
             num_ctx=int(self.settings.get("num_ctx", 4096)),
             chars_per_token_ema=float(self.settings.get("chars_per_token_ema", 1.8)),
         )
-        self.extractor = extractor_pool or ExtractorPool(num_workers=EXTRACTOR_POOL_WORKERS)
+        # Lightweight in-process threaded extractor by default (0 subprocess spawn lag, ~100MB RAM)
+        self.extractor: Any = extractor_pool if extractor_pool is not None else InProcessExtractor()
         self.owns_extractor = extractor_pool is None
         self.domain_breaker = CircuitBreaker(DOMAIN_BREAKER_THRESHOLD, DOMAIN_BREAKER_COOLDOWN_SECONDS)
         self.search_breaker = CircuitBreaker(SEARCH_BREAKER_THRESHOLD, SEARCH_BREAKER_COOLDOWN_SECONDS)
@@ -663,6 +772,26 @@ class HunterPipeline:
                             _inc("asset_harvest_count")
 
             if skip_ai_scoring:
+                # 0ms local rule-based scoring (no Ollama required!)
+                l_score, l_rubric, l_reason = compute_local_quality_score(
+                    text=cleaned_text,
+                    title=title,
+                    domain=domain,
+                    file_ext=file_ext,
+                    keyword=kw,
+                    settings=self.settings,
+                )
+                l_status = "APPROVED" if l_score >= score_threshold else "EXTRACTED"
+                self.db.save_scoring(
+                    url,
+                    status=l_status,
+                    rubric=l_rubric,
+                    profile_name="LocalRule",
+                    ai_score=l_score,
+                    ai_reason=l_reason,
+                )
+                if l_status == "APPROVED":
+                    _inc("approved")
                 _inc("processed")
                 _snap_progress()
             else:
