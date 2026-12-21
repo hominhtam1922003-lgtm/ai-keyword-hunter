@@ -60,7 +60,12 @@ class TarpitTimeoutError(TimeoutError):
 
 
 def is_public_ip(ip_str: str) -> bool:
-    """Return True strictly for globally routable unicast public IP addresses (unpacks IPv4-mapped IPv6)."""
+    """Return True strictly for globally routable unicast public IP addresses.
+
+    Safely unpacks IPv4-mapped IPv6 (::ffff:a.b.c.d) and NAT64 Well-Known Prefix
+    (64:ff9b::a.b.c.d, RFC 6052) so Vietnamese NAT64/DNS64 ISPs work while private,
+    loopback, link-local, CGNAT, and metadata targets remain strictly blocked.
+    """
     if not ip_str:
         return False
     cleaned = ip_str.strip()
@@ -71,8 +76,12 @@ def is_public_ip(ip_str: str) -> bool:
     except ValueError:
         return False
 
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in ipaddress.ip_network("64:ff9b::/96"):
+            # RFC 6052 NAT64 well-known prefix embeds target IPv4 in low 32 bits
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
 
     if (
         ip.is_private
@@ -87,6 +96,9 @@ def is_public_ip(ip_str: str) -> bool:
         if ip in ipaddress.ip_network("100.64.0.0/10"):
             return False
         if ip in ipaddress.ip_network("0.0.0.0/8"):
+            return False
+        # Fake-IP / benchmarking range often returned by VPN/AdGuard/DNS proxies (198.18.0.0/15)
+        if ip in ipaddress.ip_network("198.18.0.0/15"):
             return False
     return bool(ip.is_global)
 
@@ -148,7 +160,8 @@ def resolve_and_validate_host(hostname: str, port: int = 80) -> list[str]:
     for family, _socktype, _proto, _canonname, sockaddr in infos:
         ip_str = str(sockaddr[0])
         if not is_public_ip(ip_str):
-            raise SSRFSecurityError(f"Hostname {host} resolved to non-public IP: {ip_str}")
+            hint = " (possible VPN/WARP/AdGuard fake-IP DNS proxy)" if ip_str.startswith(("198.18.", "198.19.")) else ""
+            raise SSRFSecurityError(f"Hostname {host} resolved to non-public IP: {ip_str}{hint}")
         if ip_str in seen:
             continue
         seen.add(ip_str)
@@ -294,13 +307,16 @@ class _PinnedHTTPConnectionPool(HTTPConnectionPool):
             "host": self.host,
             "port": self.port,
             "timeout": self.timeout.connect_timeout,
-            "strict": self.strict,
             "pinned_ips": self._pinned_ips,
         }
+        # urllib3 v1 exposed `strict`; urllib3 v2 removed it
+        if _supports_kwarg(_PinnedHTTPConnection.__init__, "strict") and hasattr(self, "strict"):
+            conn_kwargs["strict"] = self.strict
         if _supports_kwarg(_PinnedHTTPConnection.__init__, "socket_options"):
             conn_kwargs["socket_options"] = self.conn_kw.get("socket_options")
         for key, val in self.conn_kw.items():
-            conn_kwargs.setdefault(key, val)
+            if _supports_kwarg(_PinnedHTTPConnection.__init__, key):
+                conn_kwargs.setdefault(key, val)
         return self.ConnectionCls(**conn_kwargs)
 
 
@@ -324,18 +340,20 @@ class _PinnedHTTPSConnectionPool(HTTPSConnectionPool):
             "host": self.host,
             "port": self.port,
             "timeout": self.timeout.connect_timeout,
-            "strict": self.strict,
             "pinned_ips": self._pinned_ips,
             "original_host": self._original_host or self.host,
         }
-        if getattr(self, "ca_certs", None) is not None:
+        if _supports_kwarg(_PinnedHTTPSConnection.__init__, "strict") and hasattr(self, "strict"):
+            conn_kwargs["strict"] = self.strict
+        if getattr(self, "ca_certs", None) is not None and _supports_kwarg(_PinnedHTTPSConnection.__init__, "ca_certs"):
             conn_kwargs["ca_certs"] = self.ca_certs
-        if getattr(self, "cert_reqs", None) is not None:
+        if getattr(self, "cert_reqs", None) is not None and _supports_kwarg(_PinnedHTTPSConnection.__init__, "cert_reqs"):
             conn_kwargs["cert_reqs"] = self.cert_reqs
-        if getattr(self, "assert_hostname", None) is not None:
+        if getattr(self, "assert_hostname", None) is not None and _supports_kwarg(_PinnedHTTPSConnection.__init__, "assert_hostname"):
             conn_kwargs["assert_hostname"] = self.assert_hostname or self._original_host or self.host
         for key, val in self.conn_kw.items():
-            conn_kwargs.setdefault(key, val)
+            if _supports_kwarg(_PinnedHTTPSConnection.__init__, key):
+                conn_kwargs.setdefault(key, val)
         return self.ConnectionCls(**conn_kwargs)
 
 
@@ -422,7 +440,9 @@ def bounded_decompress(
         return b""
 
     raw_len = len(raw_bytes)
-    max_allowed = min(max_bytes, max(raw_len * max_ratio, 65536))
+    # Use at least 1MB headroom (capped by max_bytes) so legitimate tightly-gzipped HTML/JSON
+    # pages (ratio 20x-30x) never trigger false-positive DecompressionBombError.
+    max_allowed = min(max_bytes, max(raw_len * max_ratio, 1024 * 1024))
 
     if enc == "gzip":
         decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -527,6 +547,17 @@ def safe_http_get(
         pinned_ips: list[str] | None = None
         if use_pinning:
             pinned_ips = resolve_and_validate_host(host, port)
+        elif not is_allowlisted:
+            # Even with strict_ssrf_pinning=False, still block obvious localhost/metadata targets
+            if _is_forbidden_hostname(host):
+                raise SSRFSecurityError(f"Blocked forbidden hostname: {host}")
+            try:
+                ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+                is_lit = True
+            except ValueError:
+                is_lit = False
+            if is_lit and not is_public_ip(host.strip("[]")):
+                raise SSRFSecurityError(f"Blocked non-public IP literal: {host}")
 
         session = requests.Session()
         session.trust_env = not use_pinning
@@ -609,6 +640,21 @@ def is_pdf_bytes(raw_bytes: bytes, content_type: str = "") -> bool:
     return b"%PDF-" in raw_bytes[:1024]
 
 
+def is_docx_bytes(raw_bytes: bytes, content_type: str = "") -> bool:
+    """Verify genuine .docx payload via ZIP magic bytes PK\\x03\\x04 and word/document.xml entry."""
+    if not raw_bytes or len(raw_bytes) < 64 or not raw_bytes.startswith(b"PK\x03\x04"):
+        return False
+    import io
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            names = set(zf.namelist())
+            return "word/document.xml" in names or "[Content_Types].xml" in names
+    except (zipfile.BadZipFile, OSError):
+        return False
+
+
 def check_pdf_safety(doc: Any, max_pixels_per_page: int = 4_000_000) -> tuple[bool, str]:
     """Validate PyMuPDF document is unencrypted and pages stay within pixel render budget."""
     if getattr(doc, "is_encrypted", False) or getattr(doc, "needs_pass", False):
@@ -655,6 +701,9 @@ def strip_hidden_html(html: str) -> str:
         return ""
     soup = BeautifulSoup(html, "lxml")
     for tag in list(soup.find_all(True)):
+        # Skip descendants already decomposed when a hidden ancestor was removed
+        if tag is None or getattr(tag, "attrs", None) is None:
+            continue
         aria = str(tag.get("aria-hidden", "")).strip().lower()
         hidden_attr = tag.has_attr("hidden")
         style = str(tag.get("style", ""))

@@ -10,3 +10,5 @@ certifi
 reportlab
 defusedxml
 charset-normalizer
+python-docx
+Pillow

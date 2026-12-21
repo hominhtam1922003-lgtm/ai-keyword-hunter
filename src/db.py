@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import queue
+import shutil
 import sqlite3
 import threading
 import time
+import uuid
 import zlib
 from pathlib import Path
 from typing import Any, Callable
@@ -18,6 +21,7 @@ from src.config import (
     CHUNKER_VER,
     DB_PATH,
     EXPORTS_DIR,
+    ORIGINALS_DIR,
     RESOLUTION_BUCKETS,
     STALE_LEASE_SECONDS,
     TOKENIZER_VER,
@@ -26,9 +30,31 @@ from src.config import (
 )
 from src.io_utils import atomic_write_text, utc_now_iso
 from src.security import sanitize_csv_cell
-from src.text_utils import canonicalize_url, extract_domain, simhash_bands, url_sha256
+from src.text_utils import (
+    canonicalize_url,
+    compute_simhash64,
+    content_sha256,
+    dual_layer_similarity,
+    extract_domain,
+    normalize_nfc,
+    simhash_bands,
+    simhash_hamming_distance,
+    url_sha256,
+)
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
+
+# Multi-format primary variant priority: DOCX > PDF text > Web HTML > PDF scan
+FORMAT_PRIORITY: dict[str, int] = {
+    "docx": 4,
+    "pdf": 3,
+    "web": 2,
+    "html": 2,
+    "md": 2,
+    "txt": 2,
+    "suspect_pdf_text": 1,
+    "scanned_pdf": 1,
+}
 
 VALID_STATUSES = frozenset(
     {
@@ -174,16 +200,22 @@ class HunterDB:
         db_path: Path | str = DB_PATH,
         backups_dir: Path | str | None = None,
         exports_dir: Path | str | None = None,
+        originals_dir: Path | str | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        is_default = self.db_path.resolve() == DB_PATH.resolve()
         self.backups_dir = Path(backups_dir) if backups_dir is not None else (
-            BACKUPS_DIR if self.db_path.resolve() == DB_PATH.resolve() else self.db_path.parent / "backups"
+            BACKUPS_DIR if is_default else self.db_path.parent / "backups"
         )
         self.exports_dir = Path(exports_dir) if exports_dir is not None else (
-            EXPORTS_DIR if self.db_path.resolve() == DB_PATH.resolve() else self.db_path.parent / "exports"
+            EXPORTS_DIR if is_default else self.db_path.parent / "exports"
+        )
+        self.originals_dir = Path(originals_dir) if originals_dir is not None else (
+            ORIGINALS_DIR if is_default else self.db_path.parent / "originals"
         )
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        self.originals_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
         self.conn.row_factory = sqlite3.Row
@@ -271,6 +303,17 @@ class HunterDB:
                 url_hash TEXT UNIQUE NOT NULL,
                 domain TEXT NOT NULL,
                 keyword TEXT NOT NULL,
+                topic_group TEXT DEFAULT '',
+                subject TEXT DEFAULT '',
+                doc_id TEXT DEFAULT '',
+                local_file_path TEXT DEFAULT '',
+                file_ext TEXT DEFAULT '',
+                file_size INTEGER DEFAULT 0,
+                file_sha256 TEXT DEFAULT '',
+                page_count INTEGER DEFAULT 0,
+                variant_group_id TEXT DEFAULT '',
+                is_primary_variant INTEGER DEFAULT 1,
+                has_omml_math INTEGER DEFAULT 0,
                 depth INTEGER DEFAULT 0,
                 parent_url TEXT,
                 source_type TEXT DEFAULT 'web',
@@ -370,12 +413,54 @@ class HunterDB:
                 keywords_json TEXT DEFAULT '[]',
                 metrics_json TEXT DEFAULT '{}'
             );
+
+            CREATE TABLE IF NOT EXISTS drafts (
+                draft_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT 'Bản thảo mới',
+                org_name TEXT DEFAULT '',
+                logo_path TEXT DEFAULT '',
+                watermark_text TEXT DEFAULT '',
+                custom_remove_terms_json TEXT DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS draft_items (
+                item_id TEXT PRIMARY KEY,
+                draft_id TEXT NOT NULL,
+                position INTEGER NOT NULL DEFAULT 0,
+                source_doc_id TEXT DEFAULT '',
+                source_page INTEGER DEFAULT 0,
+                shared_context_id TEXT DEFAULT '',
+                shared_context_text TEXT DEFAULT '',
+                question_type TEXT DEFAULT 'ESSAY',
+                question_text TEXT NOT NULL DEFAULT '',
+                options_json TEXT DEFAULT '[]',
+                image_paths_json TEXT DEFAULT '[]',
+                answer_key TEXT DEFAULT '',
+                solution_text TEXT DEFAULT '',
+                ai_status TEXT DEFAULT 'CLEAN_0_AI',
+                edited_text TEXT DEFAULT '',
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (draft_id) REFERENCES drafts(draft_id) ON DELETE CASCADE
+            );
             """
         )
 
-        # Additive column migrations for older schemas (v1-v4 -> v5)
+        # Additive column migrations for older schemas (v1-v7 -> v8)
         existing_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(jobs)").fetchall()}
         migrations: list[tuple[str, str]] = [
+            ("topic_group", "TEXT DEFAULT ''"),
+            ("subject", "TEXT DEFAULT ''"),
+            ("doc_id", "TEXT DEFAULT ''"),
+            ("local_file_path", "TEXT DEFAULT ''"),
+            ("file_ext", "TEXT DEFAULT ''"),
+            ("file_size", "INTEGER DEFAULT 0"),
+            ("file_sha256", "TEXT DEFAULT ''"),
+            ("page_count", "INTEGER DEFAULT 0"),
+            ("variant_group_id", "TEXT DEFAULT ''"),
+            ("is_primary_variant", "INTEGER DEFAULT 1"),
+            ("has_omml_math", "INTEGER DEFAULT 0"),
             ("depth", "INTEGER DEFAULT 0"),
             ("parent_url", "TEXT"),
             ("source_type", "TEXT DEFAULT 'web'"),
@@ -412,11 +497,17 @@ class HunterDB:
             """
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
             CREATE INDEX IF NOT EXISTS idx_jobs_keyword ON jobs(keyword);
+            CREATE INDEX IF NOT EXISTS idx_jobs_topic_group ON jobs(topic_group);
+            CREATE INDEX IF NOT EXISTS idx_jobs_subject ON jobs(subject);
+            CREATE INDEX IF NOT EXISTS idx_jobs_doc_id ON jobs(doc_id);
+            CREATE INDEX IF NOT EXISTS idx_jobs_file_sha256 ON jobs(file_sha256);
+            CREATE INDEX IF NOT EXISTS idx_jobs_variant_group ON jobs(variant_group_id);
             CREATE INDEX IF NOT EXISTS idx_jobs_domain ON jobs(domain);
             CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs(updated_at);
             CREATE INDEX IF NOT EXISTS idx_chunks_url ON chunks(url);
             CREATE INDEX IF NOT EXISTS idx_chunks_keyword ON chunks(keyword);
             CREATE INDEX IF NOT EXISTS idx_labels_kw_dom ON labels(keyword, domain);
+            CREATE INDEX IF NOT EXISTS idx_draft_items_draft ON draft_items(draft_id, position);
             """
         )
 
@@ -485,20 +576,22 @@ class HunterDB:
         depth: int = 0,
         parent_url: str | None = None,
         status: str = "DISCOVERED",
+        topic_group: str = "",
     ) -> bool:
         canon = canonicalize_url(url)
         if not canon:
             return False
         now_iso = utc_now_iso()
+        tg = (topic_group or "").strip() or keyword
         with self._lock:
             cur = self.conn.execute(
                 """
                 INSERT OR IGNORE INTO jobs (
-                    url, url_hash, domain, keyword, depth, parent_url,
+                    url, url_hash, domain, keyword, topic_group, depth, parent_url,
                     source_type, title, status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (canon, url_sha256(canon), extract_domain(canon), keyword, int(depth), parent_url, source_type, title, status, now_iso),
+                (canon, url_sha256(canon), extract_domain(canon), keyword, tg, int(depth), parent_url, source_type, title, status, now_iso),
             )
             self.conn.commit()
             return cur.rowcount > 0
@@ -600,6 +693,462 @@ class HunterDB:
                             now_iso,
                         ),
                     )
+
+        self.execute_write(_tx)
+
+    def find_by_file_sha256(self, file_sha256: str) -> sqlite3.Row | None:
+        if not file_sha256:
+            return None
+        rows = self.query_readonly("SELECT * FROM jobs WHERE file_sha256 = ? LIMIT 1", (file_sha256,))
+        return rows[0] if rows else None
+
+    def _format_rank(self, source_type: str, file_ext: str) -> int:
+        ext = (file_ext or "").lower().lstrip(".")
+        if ext in FORMAT_PRIORITY:
+            return FORMAT_PRIORITY[ext]
+        return FORMAT_PRIORITY.get((source_type or "").lower(), 2)
+
+    def save_vault_original(
+        self,
+        url: str,
+        *,
+        raw_bytes: bytes,
+        file_ext: str,
+        text_content: str,
+        source_type: str = "web",
+        title: str = "",
+        keyword: str = "",
+        topic_group: str = "",
+        subject: str = "",
+        page_count: int = 0,
+        has_omml_math: bool = False,
+        status: str = "EXTRACTED",
+        published_at: str | None = None,
+        date_confidence: str = "",
+        etag: str = "",
+        last_modified: str = "",
+        robots_decision: str = "",
+        meta_robots: str = "",
+        license_hint: str = "",
+    ) -> dict[str, Any]:
+        """Persist physical file to ./data/originals/ with 2-layer Multi-Format Vault Dedupe.
+
+        Layer 1: Exact file_sha256 -> skips duplicate binary write.
+        Layer 2: Similar text across formats -> shares variant_group_id and elects primary
+                 strictly by priority DOCX > PDF text > Web HTML > PDF scan.
+        """
+        canon = canonicalize_url(url) or url
+        ext = (file_ext or "html").lower().lstrip(".")
+        f_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+        # Layer 1: Exact binary dedupe
+        existing_bin = self.find_by_file_sha256(f_sha)
+        if existing_bin is not None and str(existing_bin["url"]) != canon:
+            return {
+                "duplicate_binary": True,
+                "doc_id": str(existing_bin["doc_id"]),
+                "existing_url": str(existing_bin["url"]),
+                "local_file_path": str(existing_bin["local_file_path"]),
+                "variant_group_id": str(existing_bin["variant_group_id"]),
+            }
+
+        existing_job = self.get_job(canon)
+        doc_id = (str(existing_job["doc_id"]) if (existing_job and existing_job["doc_id"]) else f"doc_{uuid.uuid4().hex[:10]}")
+        self.originals_dir.mkdir(parents=True, exist_ok=True)
+        local_path = self.originals_dir / f"{doc_id}.{ext}"
+        tmp_path = self.originals_dir / f".{doc_id}.{ext}.tmp"
+        tmp_path.write_bytes(raw_bytes)
+        tmp_path.replace(local_path)
+
+        if ext == "html" and text_content:
+            atomic_write_text(self.originals_dir / f"{doc_id}_text.md", text_content, encoding="utf-8")
+
+        sh_hex = compute_simhash64(text_content) if text_content else ""
+        c_sha = content_sha256(text_content) if text_content else ""
+
+        # Layer 2: Multi-format content variant grouping (DOCX > PDF text > Web > PDF scan)
+        variant_group_id = f"vg_{doc_id}"
+        is_primary = 1
+        demote_urls: list[str] = []
+        my_rank = self._format_rank(source_type, ext)
+
+        if text_content and len(text_content) >= 120:
+            group_key = topic_group or keyword
+            candidates = self.query_readonly(
+                """
+                SELECT url, doc_id, source_type, file_ext, variant_group_id, is_primary_variant,
+                       simhash, content, content_zlib
+                FROM jobs
+                WHERE url != ? AND (topic_group = ? OR keyword = ?)
+                  AND (content IS NOT NULL OR content_zlib IS NOT NULL)
+                LIMIT 150
+                """,
+                (canon, group_key, keyword or group_key),
+            )
+            for cand in candidates:
+                cand_sh = str(cand["simhash"] or "")
+                if sh_hex and cand_sh and simhash_hamming_distance(sh_hex, cand_sh) > 12:
+                    continue
+                cand_txt = read_content(cand)
+                if not cand_txt:
+                    continue
+                if dual_layer_similarity(text_content, cand_txt) >= 0.78:
+                    vg = str(cand["variant_group_id"] or f"vg_{cand['doc_id'] or uuid.uuid4().hex[:8]}")
+                    variant_group_id = vg
+                    cand_rank = self._format_rank(str(cand["source_type"]), str(cand["file_ext"]))
+                    if my_rank > cand_rank:
+                        is_primary = 1
+                        demote_urls.append(str(cand["url"]))
+                    else:
+                        is_primary = 0
+                    break
+
+        now_iso = utc_now_iso()
+        txt_col, blob_col = compress_content(text_content)
+        bucket = _infer_resolution_bucket(status)
+        kw_val = keyword or topic_group or "manual"
+        tg_val = topic_group or kw_val
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO jobs (
+                    url, url_hash, domain, keyword, topic_group, subject, doc_id,
+                    source_type, title, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (canon, url_sha256(canon), extract_domain(canon) or "local", kw_val, tg_val, subject, doc_id, source_type, title, status, now_iso),
+            )
+            conn.execute(
+                """
+                UPDATE jobs SET
+                    status=?, title=?, content=?, content_zlib=?, source_type=?,
+                    topic_group=?, subject=?, doc_id=?, local_file_path=?, file_ext=?,
+                    file_size=?, file_sha256=?, page_count=?, variant_group_id=?,
+                    is_primary_variant=?, has_omml_math=?, published_at=?, date_confidence=?,
+                    etag=?, last_modified=?, fetched_at=?, robots_decision=?, meta_robots=?,
+                    license_hint=?, content_sha256=?, simhash=?, resolution_bucket=?, updated_at=?
+                WHERE url=?
+                """,
+                (
+                    status, title, txt_col, blob_col, source_type,
+                    tg_val, subject, doc_id, str(local_path), ext,
+                    len(raw_bytes), f_sha, int(page_count), variant_group_id,
+                    int(is_primary), int(bool(has_omml_math)), published_at, date_confidence,
+                    etag, last_modified, now_iso, robots_decision, meta_robots,
+                    license_hint, c_sha, sh_hex, bucket, now_iso, canon,
+                ),
+            )
+            for dem_url in demote_urls:
+                conn.execute(
+                    "UPDATE jobs SET variant_group_id=?, is_primary_variant=0, updated_at=? WHERE url=?",
+                    (variant_group_id, now_iso, dem_url),
+                )
+            conn.execute("DELETE FROM simhash_bands WHERE url = ?", (canon,))
+            if sh_hex and status in ("EXTRACTED", "APPROVED", "SIMILAR_TEMPLATE"):
+                for b_idx, b_val in simhash_bands(sh_hex):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO simhash_bands (band_idx, band_val, keyword, url) VALUES (?, ?, ?, ?)",
+                        (b_idx, b_val, kw_val, canon),
+                    )
+
+        self.execute_write(_tx)
+        return {
+            "duplicate_binary": False,
+            "doc_id": doc_id,
+            "local_file_path": str(local_path),
+            "file_ext": ext,
+            "file_size": len(raw_bytes),
+            "file_sha256": f_sha,
+            "variant_group_id": variant_group_id,
+            "is_primary_variant": bool(is_primary),
+        }
+
+    def import_local_file(
+        self,
+        file_path: Path | str,
+        *,
+        topic_group: str = "Nhập thủ công",
+        subject: str = "",
+    ) -> dict[str, Any]:
+        """Import a local .pdf / .docx / .txt / .md file into ./data/originals/ and SQLite vault."""
+        src = Path(file_path)
+        if not src.exists() or not src.is_file():
+            raise FileNotFoundError(f"Không tìm thấy tệp: {src}")
+        ext = src.suffix.lower().lstrip(".")
+        if ext not in ("pdf", "docx", "txt", "md"):
+            raise ValueError(f"Định dạng không hỗ trợ: .{ext} (chỉ hỗ trợ .pdf, .docx, .txt, .md)")
+
+        raw_bytes = src.read_bytes()
+        text_content = ""
+        page_count = 0
+        has_omml = False
+        source_type = ext
+
+        if ext == "pdf":
+            import pymupdf
+
+            doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
+            try:
+                page_count = len(doc)
+                text_content = normalize_nfc("\n\n".join(doc[i].get_text() for i in range(min(page_count, 50)))).strip()
+                source_type = "scanned_pdf" if len(text_content) < 80 and page_count > 0 else "pdf"
+            finally:
+                doc.close()
+        elif ext == "docx":
+            from src.docx_parser import parse_docx_bytes
+
+            parsed = parse_docx_bytes(raw_bytes)
+            has_omml = bool(parsed.get("has_omml_math", False))
+            text_content = str(parsed.get("text") or "")
+            page_count = int(parsed.get("page_count", 1))
+            source_type = "docx"
+        else:
+            text_content = normalize_nfc(raw_bytes.decode("utf-8", errors="replace")).strip()
+            page_count = 1
+            source_type = ext
+
+        pseudo_url = f"https://local.import/{hashlib.sha256(str(src.resolve()).encode('utf-8')).hexdigest()[:16]}/{src.name}"
+        return self.save_vault_original(
+            pseudo_url,
+            raw_bytes=raw_bytes,
+            file_ext=ext,
+            text_content=text_content,
+            source_type=source_type,
+            title=src.stem,
+            keyword=topic_group,
+            topic_group=topic_group,
+            subject=subject,
+            page_count=page_count,
+            has_omml_math=has_omml,
+            status="EXTRACTED",
+        )
+
+    def delete_document_with_files(self, url_or_doc_id: str) -> dict[str, Any]:
+        """Synchronously remove document from DB, ./data/originals/ file, _text.md, and _media/ folder."""
+        rows = self.query_readonly(
+            "SELECT url, doc_id, local_file_path FROM jobs WHERE url = ? OR doc_id = ? LIMIT 1",
+            (canonicalize_url(url_or_doc_id) or url_or_doc_id, url_or_doc_id),
+        )
+        if not rows:
+            return {"deleted": False, "removed_files": []}
+        row = rows[0]
+        url = str(row["url"])
+        doc_id = str(row["doc_id"] or "")
+        local_p = str(row["local_file_path"] or "")
+
+        removed_files: list[str] = []
+        if local_p:
+            p = Path(local_p)
+            if p.exists():
+                p.unlink(missing_ok=True)
+                removed_files.append(str(p))
+        if doc_id:
+            txt_md = self.originals_dir / f"{doc_id}_text.md"
+            if txt_md.exists():
+                txt_md.unlink(missing_ok=True)
+                removed_files.append(str(txt_md))
+            media_dir = self.originals_dir / f"{doc_id}_media"
+            if media_dir.exists() and media_dir.is_dir():
+                shutil.rmtree(media_dir, ignore_errors=True)
+                removed_files.append(str(media_dir))
+            for q_img in self.originals_dir.glob(f"{doc_id}_q*.png"):
+                q_img.unlink(missing_ok=True)
+                removed_files.append(str(q_img))
+
+        self.purge_url(url)
+        return {"deleted": True, "url": url, "doc_id": doc_id, "removed_files": removed_files}
+
+    # ------------------------------------------------------------------ Vault & Drafts CRUD
+    def list_vault_documents(
+        self,
+        *,
+        topic_group: str = "",
+        subject: str = "",
+        file_ext: str = "",
+        title_search: str = "",
+        limit: int = 500,
+    ) -> list[sqlite3.Row]:
+        clauses: list[str] = ["(local_file_path != '' OR content IS NOT NULL OR content_zlib IS NOT NULL)"]
+        params: list[Any] = []
+        if topic_group and topic_group != "Tất cả":
+            clauses.append("(topic_group = ? OR keyword = ?)")
+            params.extend([topic_group, topic_group])
+        if subject and subject != "Tất cả":
+            clauses.append("subject = ?")
+            params.append(subject)
+        if file_ext and file_ext != "Tất cả":
+            clauses.append("LOWER(file_ext) = ?")
+            params.append(file_ext.lower().lstrip("."))
+        if title_search:
+            clauses.append("(title LIKE ? OR url LIKE ? OR keyword LIKE ?)")
+            like = f"%{title_search}%"
+            params.extend([like, like, like])
+        where = "WHERE " + " AND ".join(clauses)
+        params.append(int(limit))
+        return self.query_readonly(
+            f"SELECT * FROM jobs {where} ORDER BY is_primary_variant DESC, updated_at DESC LIMIT ?",
+            params,
+        )
+
+    def create_draft(
+        self,
+        title: str = "Bộ đề mới",
+        org_name: str = "",
+        logo_path: str = "",
+        watermark_text: str = "",
+        custom_remove_terms: list[str] | None = None,
+    ) -> str:
+        draft_id = f"draft_{uuid.uuid4().hex[:10]}"
+        now_iso = utc_now_iso()
+        terms_json = json.dumps(custom_remove_terms or [], ensure_ascii=False)
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                INSERT INTO drafts (draft_id, title, org_name, logo_path, watermark_text, custom_remove_terms_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (draft_id, title, org_name, logo_path, watermark_text, terms_json, now_iso, now_iso),
+            )
+
+        self.execute_write(_tx)
+        return draft_id
+
+    def list_drafts(self) -> list[sqlite3.Row]:
+        return self.query_readonly("SELECT * FROM drafts ORDER BY updated_at DESC")
+
+    def get_draft(self, draft_id: str) -> sqlite3.Row | None:
+        rows = self.query_readonly("SELECT * FROM drafts WHERE draft_id = ?", (draft_id,))
+        return rows[0] if rows else None
+
+    def update_draft_meta(
+        self,
+        draft_id: str,
+        *,
+        title: str,
+        org_name: str = "",
+        logo_path: str = "",
+        watermark_text: str = "",
+        custom_remove_terms: list[str] | None = None,
+    ) -> None:
+        terms_json = json.dumps(custom_remove_terms or [], ensure_ascii=False)
+        now_iso = utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                UPDATE drafts SET title=?, org_name=?, logo_path=?, watermark_text=?,
+                    custom_remove_terms_json=?, updated_at=? WHERE draft_id=?
+                """,
+                (title, org_name, logo_path, watermark_text, terms_json, now_iso, draft_id),
+            )
+
+        self.execute_write(_tx)
+
+    def add_draft_item(
+        self,
+        draft_id: str,
+        *,
+        question_text: str,
+        options: list[str] | None = None,
+        image_paths: list[str] | None = None,
+        answer_key: str = "",
+        solution_text: str = "",
+        question_type: str = "ESSAY",
+        source_doc_id: str = "",
+        source_page: int = 0,
+        shared_context_id: str = "",
+        shared_context_text: str = "",
+        ai_status: str = "CLEAN_0_AI",
+        edited_text: str = "",
+    ) -> str:
+        item_id = f"itm_{uuid.uuid4().hex[:10]}"
+        now_iso = utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            row = conn.execute("SELECT COALESCE(MAX(position), -1) + 1 FROM draft_items WHERE draft_id=?", (draft_id,)).fetchone()
+            pos = int(row[0]) if row else 0
+            conn.execute(
+                """
+                INSERT INTO draft_items (
+                    item_id, draft_id, position, source_doc_id, source_page,
+                    shared_context_id, shared_context_text, question_type, question_text,
+                    options_json, image_paths_json, answer_key, solution_text,
+                    ai_status, edited_text, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item_id, draft_id, pos, source_doc_id, int(source_page),
+                    shared_context_id, shared_context_text, question_type, question_text,
+                    json.dumps(options or [], ensure_ascii=False),
+                    json.dumps(image_paths or [], ensure_ascii=False),
+                    answer_key, solution_text, ai_status, edited_text or question_text, now_iso,
+                ),
+            )
+            conn.execute("UPDATE drafts SET updated_at=? WHERE draft_id=?", (now_iso, draft_id))
+
+        self.execute_write(_tx)
+        return item_id
+
+    def list_draft_items(self, draft_id: str) -> list[sqlite3.Row]:
+        return self.query_readonly(
+            "SELECT * FROM draft_items WHERE draft_id = ? ORDER BY position ASC, item_id ASC",
+            (draft_id,),
+        )
+
+    def update_draft_item(
+        self,
+        item_id: str,
+        *,
+        edited_text: str | None = None,
+        answer_key: str | None = None,
+        solution_text: str | None = None,
+        ai_status: str | None = None,
+    ) -> None:
+        sets: list[str] = ["updated_at=?"]
+        params: list[Any] = [utc_now_iso()]
+        if edited_text is not None:
+            sets.append("edited_text=?")
+            params.append(edited_text)
+        if answer_key is not None:
+            sets.append("answer_key=?")
+            params.append(answer_key)
+        if solution_text is not None:
+            sets.append("solution_text=?")
+            params.append(solution_text)
+        if ai_status is not None:
+            sets.append("ai_status=?")
+            params.append(ai_status)
+        params.append(item_id)
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(f"UPDATE draft_items SET {', '.join(sets)} WHERE item_id=?", params)
+
+        self.execute_write(_tx)
+
+    def move_draft_item(self, draft_id: str, item_id: str, delta: int) -> None:
+        items = list(self.list_draft_items(draft_id))
+        ids = [str(r["item_id"]) for r in items]
+        if item_id not in ids:
+            return
+        idx = ids.index(item_id)
+        nxt = idx + delta
+        if not (0 <= nxt < len(ids)):
+            return
+        ids[idx], ids[nxt] = ids[nxt], ids[idx]
+        now_iso = utc_now_iso()
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            for pos, iid in enumerate(ids):
+                conn.execute("UPDATE draft_items SET position=?, updated_at=? WHERE item_id=?", (pos, now_iso, iid))
+
+        self.execute_write(_tx)
+
+    def delete_draft_item(self, item_id: str) -> None:
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM draft_items WHERE item_id=?", (item_id,))
 
         self.execute_write(_tx)
 
@@ -881,6 +1430,45 @@ class HunterDB:
                 """,
                 (keyword, int(limit)),
             ).fetchall()
+
+    def list_approved_topics(self) -> list[tuple[str, int]]:
+        """Return [(topic_group_or_keyword, count)] for all groups having APPROVED/SIMILAR_TEMPLATE docs."""
+        rows = self.query_readonly(
+            """
+            SELECT COALESCE(NULLIF(topic_group, ''), keyword) AS grp, COUNT(*) AS cnt
+            FROM jobs
+            WHERE status IN ('APPROVED', 'SIMILAR_TEMPLATE')
+              AND (content IS NOT NULL OR content_zlib IS NOT NULL)
+            GROUP BY grp
+            ORDER BY cnt DESC, grp ASC
+            """
+        )
+        return [(str(r["grp"]), int(r["cnt"])) for r in rows if r["grp"]]
+
+    def get_approved_for_topic(self, topic_group: str = "", limit: int = 200) -> list[sqlite3.Row]:
+        """Return approved rows across all topics (if empty) or scoped to one topic_group/keyword."""
+        if not topic_group:
+            return self.query_readonly(
+                """
+                SELECT * FROM jobs
+                WHERE status IN ('APPROVED', 'SIMILAR_TEMPLATE')
+                  AND (content IS NOT NULL OR content_zlib IS NOT NULL)
+                ORDER BY ai_score DESC, COALESCE(published_at, '') DESC, updated_at DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            )
+        return self.query_readonly(
+            """
+            SELECT * FROM jobs
+            WHERE (topic_group = ? OR keyword = ?)
+              AND status IN ('APPROVED', 'SIMILAR_TEMPLATE')
+              AND (content IS NOT NULL OR content_zlib IS NOT NULL)
+            ORDER BY ai_score DESC, COALESCE(published_at, '') DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (topic_group, topic_group, int(limit)),
+        )
 
     def get_status_counts(self) -> dict[str, int]:
         with self._lock:

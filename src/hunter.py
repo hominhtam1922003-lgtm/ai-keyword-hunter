@@ -32,11 +32,13 @@ from src.config import (
     SEARCH_BREAKER_THRESHOLD,
     SIMHASH_MAX_HAMMING,
     is_domain_allowed,
+    normalize_score_threshold,
     save_settings,
 )
 from src.db import HunterDB, read_content
 from src.extractor import ExtractorPool
 from src.io_utils import append_jsonl, has_enough_disk_space, keep_system_awake, utc_now_iso
+from src.keyword_researcher import AdaptiveSearchCooldown, infer_subject_from_text, strict_topic_guard
 from src.providers import RSSAndManualProvider, build_provider
 from src.security import safe_http_get
 from src.text_utils import (
@@ -143,13 +145,15 @@ class RobotsCache:
                     parser.parse(raw.decode("utf-8", errors="replace").splitlines())
                 else:
                     parser = None
-            except Exception:
+            except Exception as exc:
+                # Fail-open on robots.txt network/timeout/temp-block errors; only explicit Disallow blocks URLs
+                logging.getLogger("hunter").debug("robots.txt fetch failed for %s (fail-open): %s", origin, exc)
                 parser = None
             with self._lock:
                 self._cache[origin] = (now, parser)
 
         if parser is None:
-            return True, "allow_no_robots"
+            return True, "allow_robots_unavailable"
         allowed = parser.can_fetch(user_agent, url)
         return (allowed, "allow" if allowed else "disallowed_by_robots")
 
@@ -375,16 +379,18 @@ class HunterPipeline:
         self.consumer_failed_event.clear()
         stats: dict[str, int] = {
             "total": len(items), "processed": 0, "extracted": 0, "approved": 0, "rejected": 0,
+            "pdf_count": 0, "docx_count": 0, "web_count": 0, "asset_harvest_count": 0,
             "access_wall": 0, "hub_page": 0, "hub_harvest_count": 0, "shop_spam": 0,
             "duplicate": 0, "similar_template": 0, "low_quality": 0, "scanned_pdf": 0,
             "suspect_pdf_text": 0, "encrypted_pdf": 0, "too_old": 0, "security_blocked": 0,
             "robots_blocked": 0, "failed": 0,
         }
         profile_name = str(self.settings.get("profile", "Tổng quát"))
-        score_threshold = float(self.settings.get("score_threshold", 65.0))
+        score_threshold = normalize_score_threshold(self.settings.get("score_threshold", 6.5))
         max_age_days = int(self.settings.get("max_age_days", 0) or 0)
         respect_robots = bool(self.settings.get("respect_robots", True))
-        strict_pinning = bool(self.settings.get("strict_ssrf_pinning", True))
+        strict_pinning = bool(self.settings.get("strict_ssrf_pinning", False))
+        prefer_assets = bool(self.settings.get("prefer_assets", True))
 
         pending: deque[dict[str, Any]] = deque(round_robin_schedule(items, key_fn=lambda x: str(x.get("keyword", ""))))
         gpu_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=PRODUCER_QUEUE_MAXSIZE)
@@ -414,13 +420,17 @@ class HunterPipeline:
                     allowed, reason = is_domain_allowed(domain, self.settings)
                     if not allowed:
                         self.db.mark_status(url, "BLOCKED_SECURITY", error_msg=reason)
+                        self._log(f"[Producer] BLOCKED_SECURITY ({reason}): {url}")
                         stats["security_blocked"] += 1
                         stats["processed"] += 1
+                        self._emit_progress(stats)
                         continue
                     if self.domain_breaker.is_open(domain):
                         self.db.mark_status(url, "FAILED", error_msg="domain_breaker_open")
+                        self._log(f"[Producer] FAILED (domain_breaker_open): {url}")
                         stats["failed"] += 1
                         stats["processed"] += 1
+                        self._emit_progress(stats)
                         continue
 
                     robots_decision = "skipped"
@@ -428,26 +438,29 @@ class HunterPipeline:
                         r_ok, robots_decision = self.robots_cache.is_allowed(url, strict_pinning=strict_pinning)
                         if not r_ok:
                             self.db.save_document_atomic(url, status="ROBOTS_DISALLOWED", robots_decision=robots_decision, error_msg=robots_decision)
+                            self._log(f"[Producer] ROBOTS_DISALLOWED ({robots_decision}): {url}")
                             stats["robots_blocked"] += 1
                             stats["processed"] += 1
+                            self._emit_progress(stats)
                             continue
 
                     if respect_rate_limit and not self.rate_limiter.wait_for(domain, self.stop_event):
                         break
 
                     self.db.mark_status(url, "EXTRACTING", increment_attempts=True)
-                    self._log(f"[Producer] Trích xuất ({depth}): {url}")
                     resp = self.extractor.extract(url, keyword=kw, strict_pinning=strict_pinning, source_type=src_type)
 
                     if not resp.get("ok"):
                         kind = resp.get("error_kind", "runtime")
-                        err = str(resp.get("error", "unknown"))
+                        err = str(resp.get("error", "unknown"))[:180]
                         if kind == "security":
                             self.db.mark_status(url, "BLOCKED_SECURITY", error_msg=err)
+                            self._log(f"[Producer] BLOCKED_SECURITY ({err}): {url}")
                             stats["security_blocked"] += 1
                         else:
                             self.domain_breaker.record_failure(domain)
                             self.db.mark_status(url, "FAILED", error_msg=err)
+                            self._log(f"[Producer] FAILED ({err}): {url}")
                             stats["failed"] += 1
                         stats["processed"] += 1
                         self._emit_progress(stats)
@@ -467,7 +480,9 @@ class HunterPipeline:
 
                     if data.get("access_wall"):
                         self.domain_breaker.record_failure(domain)
-                        self.db.save_document_atomic(url, status="ACCESS_WALL", title=title, content=text, source_type=real_type, robots_decision=robots_decision, error_msg=str(data.get("wall_reason", "")))
+                        wall_r = str(data.get("wall_reason", ""))[:120]
+                        self.db.save_document_atomic(url, status="ACCESS_WALL", title=title, content=text, source_type=real_type, robots_decision=robots_decision, error_msg=wall_r)
+                        self._log(f"[Producer] ACCESS_WALL ({wall_r}): {url}")
                         stats["access_wall"] += 1
                         stats["processed"] += 1
                         self._emit_progress(stats)
@@ -533,8 +548,76 @@ class HunterPipeline:
                     initial_status = "SIMILAR_TEMPLATE" if verdict == "SIMILAR_TEMPLATE" else "EXTRACTED"
                     if verdict == "SIMILAR_TEMPLATE":
                         stats["similar_template"] += 1
-                    self.db.save_document_atomic(url, status=initial_status, title=title, content=cleaned_text, source_type=real_type, published_at=published_at, date_confidence=date_conf, etag=etag, last_modified=last_mod, robots_decision=robots_decision, meta_robots=meta_robots, license_hint=license_hint, content_sha=sha, simhash=sh_hex)
+
+                    # Persist original binary/HTML into ./data/originals/ when staged by extractor
+                    raw_stage_path = str(data.get("raw_stage_path") or "")
+                    file_ext = str(data.get("file_ext") or ("pdf" if real_type == "pdf" else "docx" if real_type == "docx" else "html"))
+                    subject_val = infer_subject_from_text(f"{kw} {title}")
+                    topic_grp = str(job.get("topic_group") or kw)
+                    saved_vault = False
+                    if raw_stage_path and Path(raw_stage_path).exists():
+                        try:
+                            raw_bytes = Path(raw_stage_path).read_bytes()
+                            vault_res = self.db.save_vault_original(
+                                url,
+                                raw_bytes=raw_bytes,
+                                file_ext=file_ext,
+                                text_content=cleaned_text,
+                                source_type=real_type,
+                                title=title,
+                                keyword=kw,
+                                topic_group=topic_grp,
+                                subject=subject_val,
+                                page_count=int(data.get("page_count", 0) or 0),
+                                has_omml_math=bool(data.get("has_omml_math", False)),
+                                status=initial_status,
+                                published_at=published_at,
+                                date_confidence=date_conf,
+                                etag=etag,
+                                last_modified=last_mod,
+                                robots_decision=robots_decision,
+                                meta_robots=meta_robots,
+                                license_hint=license_hint,
+                            )
+                            saved_vault = True
+                            if vault_res.get("duplicate_binary"):
+                                self.db.mark_status(url, "DUPLICATE_CONTENT", error_msg="duplicate_file_sha256")
+                                stats["duplicate"] += 1
+                                stats["processed"] += 1
+                                self._emit_progress(stats)
+                                continue
+                        finally:
+                            Path(raw_stage_path).unlink(missing_ok=True)
+                    if not saved_vault:
+                        self.db.save_document_atomic(url, status=initial_status, title=title, content=cleaned_text, source_type=real_type, published_at=published_at, date_confidence=date_conf, etag=etag, last_modified=last_mod, robots_decision=robots_decision, meta_robots=meta_robots, license_hint=license_hint, content_sha=sha, simhash=sh_hex)
+
+                    if file_ext == "pdf":
+                        stats["pdf_count"] += 1
+                    elif file_ext == "docx":
+                        stats["docx_count"] += 1
+                    else:
+                        stats["web_count"] += 1
                     stats["extracted"] += 1
+                    self._log(f"[Producer] {initial_status} ({file_ext.upper()}, {len(cleaned_text)} chars): {url}")
+
+                    # 2-Step Asset Resolver: enqueue real PDF/DOCX/GDrive links discovered on HTML pages (depth=0)
+                    if prefer_assets and depth == 0 and file_ext == "html" and data.get("asset_links"):
+                        for asset in (data.get("asset_links") or [])[:4]:
+                            a_url = str(asset.get("url", ""))
+                            a_kind = str(asset.get("kind", "pdf"))
+                            if not a_url:
+                                continue
+                            a_allowed, _ = is_domain_allowed(extract_domain(a_url), self.settings)
+                            if not a_allowed:
+                                continue
+                            if self.db.upsert_discovered(
+                                a_url, kw, title=str(asset.get("title") or title),
+                                source_type=("docx" if a_kind == "docx" else "pdf"),
+                                depth=1, parent_url=url, topic_group=topic_grp,
+                            ):
+                                pending.append({"url": a_url, "keyword": kw, "topic_group": topic_grp, "depth": 1, "source_type": ("docx" if a_kind == "docx" else "pdf"), "title": str(asset.get("title") or title)})
+                                stats["asset_harvest_count"] += 1
+                                stats["total"] += 1
 
                     if skip_ai_scoring:
                         stats["processed"] += 1
@@ -609,6 +692,10 @@ class HunterPipeline:
         max_results_per_kw: int = 10,
         resume_only: bool = False,
         include_failed: bool = False,
+        skip_ai_scoring: bool = False,
+        topic_group: str = "",
+        strict_topic_guard_enabled: bool = False,
+        keyword_progress_fn: Callable[[int, int, str], None] | None = None,
     ) -> dict[str, Any]:
         ok_disk, free_bytes = has_enough_disk_space(self.db.db_path.parent, MIN_FREE_DISK_BYTES)
         if not ok_disk:
@@ -626,7 +713,8 @@ class HunterPipeline:
         num_ctx = int(self.settings.get("num_ctx", 4096))
         mode = str(self.settings.get("search_mode", "Cả hai"))
         q_exp = bool(self.settings.get("query_expansion", False))
-        strict_pinning = bool(self.settings.get("strict_ssrf_pinning", True))
+        strict_pinning = bool(self.settings.get("strict_ssrf_pinning", False))
+        cooldown = AdaptiveSearchCooldown()
 
         run_id = self.db.start_run(profile_name, model, num_ctx, provider_name, keywords)
         t_start = time.monotonic()
@@ -634,28 +722,52 @@ class HunterPipeline:
 
         if not resume_only:
             provider = build_provider(provider_name, str(self.settings.get("searxng_url", "")), self.settings.get("searxng_allowlist"))
-            for kw in keywords:
+            total_kws = len(keywords)
+            guard_topic = topic_group.strip() or (keywords[0] if keywords else "")
+            guard_rejected = 0
+            for kw_idx, kw in enumerate(keywords, start=1):
                 if self.stop_event.is_set() or self.search_breaker.is_open(provider_name):
                     break
+                if keyword_progress_fn is not None:
+                    try:
+                        keyword_progress_fn(kw_idx, total_kws, kw)
+                    except Exception as exc:
+                        self._logger.debug("keyword_progress_fn error: %s", exc)
                 try:
                     found = provider.search(kw, max_results=max_results_per_kw, mode=mode, query_expansion=q_exp, strict_pinning=strict_pinning)
                     self.search_breaker.record_success(provider_name)
+                    kept = 0
                     for item in found:
-                        if self.db.upsert_discovered(item.url, kw, title=item.title, source_type=item.source_type):
+                        if strict_topic_guard_enabled and guard_topic:
+                            ok_t, why_t = strict_topic_guard(item.url, item.title, guard_topic, snippet=item.snippet)
+                            if not ok_t:
+                                guard_rejected += 1
+                                self._logger.debug("[StrictGuard] Loại %s (%s)", item.url, why_t)
+                                continue
+                        if self.db.upsert_discovered(
+                            item.url, kw, title=item.title, source_type=item.source_type, topic_group=topic_group
+                        ):
                             discovered_count += 1
-                    self._log(f"[Discovery:{provider_name}] '{kw}' -> {len(found)} URL")
+                        kept += 1
+                    self._log(f"[Discovery:{provider_name}] Từ khóa {kw_idx}/{total_kws} '{kw}' -> {kept}/{len(found)} URL")
+                    if kw_idx < total_kws:
+                        delay = cooldown.wait_if_needed(len(found), self.stop_event)
+                        if cooldown.consecutive_zeros >= 2:
+                            self._log(f"[Cooldown] DDGS trả 0 URL liên tiếp ({cooldown.consecutive_zeros}x), nghỉ {delay:.1f}s")
                 except Exception as exc:
                     self.search_breaker.record_failure(provider_name)
-                    self._log(f"[Discovery:{provider_name}] Lỗi '{kw}': {exc}")
+                    self._log(f"[Discovery:{provider_name}] Lỗi '{kw}': {type(exc).__name__}: {exc}")
+            if guard_rejected:
+                self._log(f"[StrictGuard] Đã loại {guard_rejected} URL lạc lớp/lạc ngôn ngữ.")
 
             if manual_urls or rss_feeds:
                 extra = RSSAndManualProvider(urls=manual_urls, rss_feeds=rss_feeds).search(keywords[0] if keywords else "manual", strict_pinning=strict_pinning)
                 for item in extra:
-                    if self.db.upsert_discovered(item.url, item.keyword, title=item.title, source_type=item.source_type):
+                    if self.db.upsert_discovered(item.url, item.keyword, title=item.title, source_type=item.source_type, topic_group=topic_group):
                         discovered_count += 1
 
         items = [dict(r) for r in self.db.fetch_pending_jobs(keywords=keywords or None, include_failed=include_failed)]
-        stats = self.run_items(items)
+        stats = self.run_items(items, skip_ai_scoring=skip_ai_scoring)
         avg_tps = round(sum(self.ai_client.tok_per_sec_samples) / len(self.ai_client.tok_per_sec_samples), 2) if self.ai_client.tok_per_sec_samples else 0.0
         self.settings["chars_per_token_ema"] = self.ai_client.chars_per_token_ema
         try:

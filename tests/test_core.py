@@ -67,7 +67,7 @@ class _DummyAI:
     def score_article(self, **_kwargs):
         return {
             "rubric": {"relevance": 8, "depth": 8, "credibility": 7, "actionability": 7},
-            "ai_score": 76.0,
+            "ai_score": 7.6,
             "reason": "Tốt",
             "summary": "Tóm tắt",
             "injection_flags": [],
@@ -404,6 +404,341 @@ class TestPipelineAndIPC(unittest.TestCase):
                 self.assertEqual(res.get("echo_len"), len(big))
             finally:
                 pool.close()
+
+
+class TestLiveFixesAndKeywordResearcher(unittest.TestCase):
+    def test_nat64_and_proxy_fake_ip_rules(self) -> None:
+        # NAT64 embedding public IPv4 (VN ISP DNS64) MUST be allowed
+        self.assertTrue(is_public_ip("64:ff9b::6703:f55c"))  # 103.3.245.92 (vietjack.com)
+        self.assertTrue(is_public_ip("64:ff9b::abf4:2113"))  # 171.244.33.19 (vndoc.com)
+        # NAT64 embedding private/loopback/metadata MUST stay blocked
+        self.assertFalse(is_public_ip("64:ff9b::7f00:1"))
+        self.assertFalse(is_public_ip("64:ff9b::a9fe:a9fe"))
+        self.assertFalse(is_public_ip("64:ff9b::0a00:0001"))
+        # Fake-IP proxy range 198.18.0.0/15 flagged as non-public with clear hint
+        self.assertFalse(is_public_ip("198.18.0.1"))
+        fake_vpn = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 443))]
+        with patch("src.security.socket.getaddrinfo", return_value=fake_vpn):
+            with self.assertRaises(SSRFSecurityError) as ctx:
+                resolve_and_validate_host("vpn-proxied.example", 443)
+            self.assertIn("198.18.0.1", str(ctx.exception))
+            self.assertIn("VPN", str(ctx.exception))
+
+        # strict_ssrf_pinning=False MUST still block localhost & 169.254.169.254
+        with self.assertRaises(SSRFSecurityError):
+            safe_http_get("http://127.0.0.1/", max_bytes=1024, strict_pinning=False)
+        with self.assertRaises(SSRFSecurityError):
+            safe_http_get("http://169.254.169.254/latest/meta-data/", max_bytes=1024, strict_pinning=False)
+
+    def test_gzip_and_deflate_chunked_without_content_length(self) -> None:
+        import zlib
+
+        plain = ("Dữ liệu tiếng Việt nén chunked không Content-Length. " * 200).encode("utf-8")
+        gz_bytes = gzip.compress(plain)
+        df_bytes = zlib.compress(plain)
+
+        class _ChunkedRaw:
+            def __init__(self, data: bytes) -> None:
+                self._buf = data
+                self._pos = 0
+                self.decode_content = False
+
+            def read(self, n: int, decode_content: bool = False) -> bytes:
+                if self._pos >= len(self._buf):
+                    return b""
+                out = self._buf[self._pos : self._pos + min(n, 4096)]
+                self._pos += len(out)
+                return out
+
+        class _ChunkedResp:
+            def __init__(self, data: bytes, enc: str) -> None:
+                self.status_code = 200
+                self.headers = {"Content-Type": "text/html; charset=utf-8", "Content-Encoding": enc}
+                self.raw = _ChunkedRaw(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        for enc, payload in (("gzip", gz_bytes), ("deflate", df_bytes)):
+            with patch("src.security.resolve_and_validate_host", return_value=["1.1.1.1"]), \
+                 patch("src.security.requests.Session.get", return_value=_ChunkedResp(payload, enc)):
+                _fu, _ct, decoded, st, _hdrs = safe_http_get("https://ok.example/", max_bytes=2 * 1024 * 1024)
+                self.assertEqual(st, 200)
+                self.assertEqual(decoded, plain)
+
+    def test_ssl_error_not_classified_as_blocked_security(self) -> None:
+        import ssl
+        from src.extractor import _handle_worker_request
+
+        with patch("src.extractor.safe_http_get", side_effect=ssl.SSLError("certificate verify failed")):
+            res = _handle_worker_request({"type": "extract", "url": "https://badssl.example/", "keyword": "test"})
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error_kind"], "runtime")
+            self.assertIn("SSLError", res["error"])
+
+    def test_robots_network_error_fails_open(self) -> None:
+        from src.hunter import RobotsCache
+
+        cache = RobotsCache()
+        with patch("src.hunter.safe_http_get", side_effect=TimeoutError("robots timeout")):
+            allowed, reason = cache.is_allowed("https://vietjack.com/bai-viet")
+            self.assertTrue(allowed)
+            self.assertEqual(reason, "allow_robots_unavailable")
+
+    def test_score_threshold_scale_sync(self) -> None:
+        from src.config import compute_weighted_score, normalize_score_threshold
+
+        # Unified 1-10 scale: legacy >10 values auto-migrate (65.0 -> 6.5, 70.0 -> 7.0)
+        self.assertEqual(normalize_score_threshold(65.0), 6.5)
+        self.assertEqual(normalize_score_threshold(70.0), 7.0)
+        self.assertEqual(normalize_score_threshold(6.5), 6.5)
+        score = compute_weighted_score(
+            {"relevance": 8, "depth": 7, "credibility": 7, "actionability": 8}, "Tổng quát"
+        )
+        self.assertLessEqual(score, 10.0)
+        self.assertGreaterEqual(score, normalize_score_threshold(65.0))
+        self.assertGreaterEqual(score, normalize_score_threshold(6.5))
+
+    def test_v59_asset_resolver_vault_dedupe_and_local_import(self) -> None:
+        import io as _io
+        import docx as python_docx
+        from src.asset_resolver import detect_verified_asset_ext, resolve_assets_from_html, rewrite_google_drive_url
+        from src.keyword_researcher import AdaptiveSearchCooldown, expand_missing_subjects_tier2, generate_tiered_keywords
+
+        # 1. Asset Resolver (PDF, DOCX, iframe, Google Drive)
+        self.assertEqual(
+            rewrite_google_drive_url("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrSt/view"),
+            "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrSt",
+        )
+        html = (
+            '<a href="/d/de1.docx">Tải Word</a>'
+            '<a download href="/tai-ve-de-thi?id=9">Tải về</a>'
+            '<iframe src="/embed/de2.pdf"></iframe>'
+            '<a href="https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrSt">Drive</a>'
+        )
+        cands = resolve_assets_from_html(html, "https://tailieuonthi.edu.vn/bai-1")
+        kinds = [c.kind for c in cands]
+        self.assertEqual(kinds[0], "docx")
+        self.assertIn("pdf", kinds)
+        self.assertIn("gdrive", kinds)
+        self.assertIsNone(detect_verified_asset_ext(b"<html>fake pdf</html>"))
+
+        # 2. 3-Tier keywords + AdaptiveSearchCooldown + Tier-2 missing subjects
+        t1, meta1 = generate_tiered_keywords("ôn thi học kì 1 lớp 10", tier="core")
+        self.assertEqual(len(t1), 22)  # 11 subjects x 2 core keywords
+        missing_t2 = expand_missing_subjects_tier2("ôn thi học kì 1 lớp 10", {"Toán": 5, "Ngữ văn": 0})
+        self.assertFalse(any("Toán" in k for k in missing_t2))
+        self.assertTrue(any("Ngữ văn" in k for k in missing_t2))
+
+        cd = AdaptiveSearchCooldown(base_delay=1.0, min_cooldown=8.0, max_cooldown=15.0)
+        self.assertEqual(cd.record_result(0), 1.0)
+        d2 = cd.record_result(0)
+        self.assertTrue(8.0 <= d2 <= 15.0)
+        self.assertEqual(cd.record_result(5), 1.0)
+
+        # 3. Vault Multi-Format Dedupe (DOCX > PDF text > Web > PDF scan) + binary SHA-256 + local import + delete
+        buf = _io.BytesIO()
+        doc = python_docx.Document()
+        doc.add_paragraph("Đề thi học kì 1 Toán lớp 10 có đáp án chi tiết đầy đủ chuyên đề vectơ mệnh đề tập hợp hệ thức lượng tam giác.")
+        doc.save(buf)
+        docx_bytes = buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = HunterDB(Path(tmp) / "hunter.db", backups_dir=Path(tmp) / "backups", originals_dir=Path(tmp) / "originals")
+            try:
+                body = "Đề thi học kì 1 Toán lớp 10 có đáp án chi tiết đầy đủ chuyên đề vectơ mệnh đề tập hợp hệ thức lượng tam giác. " * 2
+                r_web = db.save_vault_original("https://w.example/1", raw_bytes=b"<html>x</html>", file_ext="html", text_content=body, source_type="web", topic_group="hk1")
+                r_docx = db.save_vault_original("https://d.example/1.docx", raw_bytes=docx_bytes, file_ext="docx", text_content=body, source_type="docx", topic_group="hk1")
+                r_dup = db.save_vault_original("https://d2.example/copy.docx", raw_bytes=docx_bytes, file_ext="docx", text_content=body, source_type="docx", topic_group="hk1")
+                self.assertEqual(r_web["variant_group_id"], r_docx["variant_group_id"])
+                self.assertTrue(r_docx["is_primary_variant"])
+                self.assertEqual(db.get_job("https://w.example/1")["is_primary_variant"], 0)
+                self.assertTrue(r_dup["duplicate_binary"])
+
+                # Local file import (.docx) & cascade delete removes physical file
+                local_docx = Path(tmp) / "local_toan10.docx"
+                local_docx.write_bytes(docx_bytes + b"")
+                # Use unique content for local import so it's not skipped by binary sha256
+                doc2 = python_docx.Document()
+                doc2.add_paragraph("Đề cương Vật lý lớp 10 học kì 1 chuyển động thẳng biến đổi đều và định luật Newton.")
+                doc2.save(str(local_docx))
+                imp = db.import_local_file(local_docx, topic_group="hk1", subject="Vật lý")
+                self.assertFalse(imp["duplicate_binary"])
+                self.assertTrue(Path(imp["local_file_path"]).exists())
+                del_r = db.delete_document_with_files(imp["doc_id"])
+                self.assertTrue(del_r["deleted"])
+                self.assertFalse(Path(imp["local_file_path"]).exists())
+            finally:
+                db.close()
+
+    def test_keyword_researcher_exam_and_strict_topic_guard(self) -> None:
+        from src.keyword_researcher import generate_structured_keywords, strict_topic_guard
+
+        kws, meta = generate_structured_keywords("ôn thi học kì 1 lớp 10")
+        self.assertGreaterEqual(len(kws), 100)
+        self.assertTrue(meta["is_exam"])
+        self.assertEqual(meta["grade"], 10)
+        self.assertEqual(meta["semester"], 1)
+        for kw in kws:
+            self.assertGreaterEqual(len(kw.split()), 3, f"Short garbage keyword: {kw!r}")
+
+        # General non-exam topic also produces >= 100 keywords
+        gen_kws, gen_meta = generate_structured_keywords("tối ưu docker fastapi")
+        self.assertGreaterEqual(len(gen_kws), 100)
+        self.assertFalse(gen_meta["is_exam"])
+
+        # Strict Topic Guard blocks off-grade & wrong-language URLs, keeps grade 10
+        self.assertFalse(strict_topic_guard("https://vndoc.com/de-thi-toan-lop-1-hk1", "Đề thi Toán lớp 1", "ôn thi học kì 1 lớp 10")[0])
+        self.assertFalse(strict_topic_guard("https://vndoc.com/de-thi-toan-lop-11-hk1", "Đề thi Toán lớp 11", "ôn thi học kì 1 lớp 10")[0])
+        self.assertFalse(strict_topic_guard("https://en.wikipedia.org/wiki/On_This_Winter's_Night", "On This Winter's Night", "ôn thi học kì 1 lớp 10")[0])
+        self.assertFalse(strict_topic_guard("https://grokipedia.com/page/Pass_This_On", "Pass This On", "ôn thi học kì 1 lớp 10")[0])
+        self.assertFalse(strict_topic_guard("https://vietjack.com/de-thi-toan-lop-10-hk2", "Đề thi Toán lớp 10 học kì 2", "ôn thi học kì 1 lớp 10")[0])
+        self.assertTrue(strict_topic_guard("https://vietjack.com/de-thi-toan-lop-10-hk1", "Đề thi Toán lớp 10 học kì 1", "ôn thi học kì 1 lớp 10")[0])
+
+    def test_db_topic_group_export_queries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = HunterDB(Path(tmp) / "hunter.db", backups_dir=Path(tmp) / "backups")
+            try:
+                db.upsert_discovered("https://vietjack.com/a", "đề thi Toán lớp 10", topic_group="ôn thi học kì 1 lớp 10")
+                db.upsert_discovered("https://vndoc.com/b", "đề thi Văn lớp 10", topic_group="ôn thi học kì 1 lớp 10")
+                db.save_document_atomic("https://vietjack.com/a", status="APPROVED", content="Nội dung Toán 10")
+                db.save_document_atomic("https://vndoc.com/b", status="APPROVED", content="Nội dung Văn 10")
+                topics = db.list_approved_topics()
+                self.assertEqual(topics, [("ôn thi học kì 1 lớp 10", 2)])
+                rows = db.get_approved_for_topic("ôn thi học kì 1 lớp 10")
+                self.assertEqual(len(rows), 2)
+                all_rows = db.get_approved_for_topic("")
+                self.assertEqual(len(all_rows), 2)
+            finally:
+                db.close()
+
+
+class TestStudioM2M3(unittest.TestCase):
+    def test_docx_omml_and_media_extraction(self) -> None:
+        import io as _io
+        import docx as python_docx
+        from PIL import Image as PILImage
+        from xml.etree import ElementTree as ET
+        from src.docx_parser import omml_to_text, parse_docx_bytes
+
+        omml = ET.fromstring(
+            '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+            "<m:rad><m:e><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e></m:rad>"
+            "</m:oMath>"
+        )
+        self.assertEqual(omml_to_text(omml), "sqrt(x^2)")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_p = Path(tmp) / "pic.png"
+            PILImage.new("RGB", (64, 64), color=(20, 120, 200)).save(str(img_p))
+            d = python_docx.Document()
+            d.add_paragraph("Đề thi Toán lớp 10")
+            d.add_picture(str(img_p))
+            buf = _io.BytesIO()
+            d.save(buf)
+            parsed = parse_docx_bytes(buf.getvalue(), doc_id="doc_t1", originals_dir=tmp)
+            self.assertIn("Đề thi Toán lớp 10", parsed["text"])
+            self.assertEqual(len(parsed["media_paths"]), 1)
+            self.assertTrue(Path(parsed["media_paths"][0]).exists())
+
+    def test_exam_splitter_pdf_crop_debrand_editor_and_exports(self) -> None:
+        import pymupdf
+        from PIL import Image as PILImage
+        from src.debrander import debrand_pdf_pages, debrand_text
+        from src.exam_splitter import crop_pdf_question_images, parse_page_range, split_exam_questions
+        from src.studio_editor import (
+            edit_draft_item,
+            find_duplicate_draft_items,
+            verify_arithmetic_claims_ast,
+            verify_numeric_and_answer_lock,
+        )
+        from src.studio_exporters import (
+            choose_option_grid_columns,
+            export_studio_docx,
+            export_studio_markdown_and_json,
+            export_studio_pdf,
+        )
+
+        self.assertEqual(parse_page_range("1-3, 5", 6), [1, 2, 3, 5])
+        exam_text = (
+            "PHẦN I. TRẮC NGHIỆM\n"
+            "Read the following passage carefully.\n"
+            "Climate change affects agriculture globally.\n"
+            "Câu 1. Chọn đáp án đúng cho 2 + 2.\n"
+            "A. 3   B. 4   C. 5   D. 6\n"
+            "Câu 2. Dựa vào Câu 1 suy ra khẳng định đúng sai:\n"
+            "a) 4 là số chẵn\nb) 4 là số lẻ\nc) 4 chia hết cho 2\nd) 4 âm\n"
+            "BẢNG ĐÁP ÁN\n"
+            "| 1 | B |\n| 2 | ĐSĐS |\n"
+        )
+        units = split_exam_questions(exam_text)
+        self.assertEqual(len(units), 2)
+        self.assertEqual(units[0].question_type, "MCQ_4")
+        self.assertEqual(units[0].answer_key, "B")
+        self.assertTrue(units[0].shared_context_id)
+        self.assertEqual(units[1].question_type, "TRUE_FALSE_4")
+        self.assertEqual(units[1].answer_key, "ĐSĐS")
+
+        # PDF with repeated header/footer (top/bottom 8%) + diagram inside Câu 1 Y-band
+        with tempfile.TemporaryDirectory() as tmp:
+            img_p = Path(tmp) / "diag.png"
+            PILImage.new("RGB", (140, 80), color=(200, 60, 40)).save(str(img_p))
+            pdf_p = Path(tmp) / "exam.pdf"
+            doc = pymupdf.open()
+            for p_i in range(3):
+                pg = doc.new_page(width=595, height=842)
+                pg.insert_text((50, 30), "vietjack.com - Tai lieu mien phi")
+                pg.insert_text((50, 820), f"Trang {p_i + 1}/3")
+                if p_i == 0:
+                    pg.insert_text((50, 120), "Cau 1. Tinh dien tich hinh ben.")
+                    pg.insert_image(pymupdf.Rect(60, 145, 200, 225), filename=str(img_p))
+                    pg.insert_text((50, 260), "Cau 2. Giai phuong trinh x + 1 = 0.")
+                else:
+                    pg.insert_text((50, 140), f"Noi dung trang {p_i + 1}")
+            doc.save(str(pdf_p))
+            doc.close()
+
+            cleaned_pdf, rm_pdf = debrand_pdf_pages(pdf_p)
+            self.assertNotIn("vietjack.com", cleaned_pdf)
+            self.assertTrue(rm_pdf)
+
+            u_pdf = split_exam_questions("Câu 1. Tính diện tích hình bên.\nCâu 2. Giải phương trình x + 1 = 0.")
+            crop_pdf_question_images(pdf_p, u_pdf, doc_id="doc_crop", out_dir=tmp)
+            self.assertEqual(len(u_pdf[0].image_paths), 1)
+            self.assertTrue(Path(u_pdf[0].image_paths[0]).exists())
+
+            # Numeric-Lock, AST check, Draft Deduper, 0% AI clean
+            self.assertFalse(verify_numeric_and_answer_lock("Giá 1500đ", "Giá 1600đ", "A", "A")["ok"])
+            self.assertTrue(verify_arithmetic_claims_ast("2 + 3 * 5 = 25"))
+            self.assertFalse(verify_arithmetic_claims_ast("2 + 3 * 5 = 17"))
+            clean_res = edit_draft_item({"question_text": "zalo: 0912345678\nCâu hỏi 10 + 5."}, mode="CLEAN_0_AI")
+            self.assertIn("10 + 5", clean_res["edited_text"])
+            self.assertTrue(clean_res["removed_lines"])
+
+            # Smart Option Grid + Draft DB CRUD + PDF/DOCX/MD/JSON exports
+            self.assertEqual(choose_option_grid_columns(["A. 1", "B. 2", "C. 3", "D. 4"]), 4)
+            self.assertEqual(choose_option_grid_columns(["A. Phương án trung bình 1", "B. Phương án trung bình 2", "C. Phương án trung bình 3", "D. Phương án trung bình 4"]), 2)
+            self.assertEqual(choose_option_grid_columns(["A. " + "x" * 60, "B. " + "y" * 60]), 1)
+
+            db = HunterDB(Path(tmp) / "studio.db", backups_dir=Path(tmp) / "bak", originals_dir=Path(tmp) / "orig")
+            try:
+                did = db.create_draft(title="Đề Thi Toán 10 HK1", org_name="Studio Test", watermark_text="NHÁP")
+                db.add_draft_item(did, question_text=units[0].question_text, options=units[0].options, image_paths=u_pdf[0].image_paths, answer_key=units[0].answer_key, solution_text="Vì 2 + 2 = 4.")
+                db.add_draft_item(did, question_text=units[1].question_text, options=units[1].options, answer_key=units[1].answer_key)
+                items = [dict(r) for r in db.list_draft_items(did)]
+                meta = dict(db.get_draft(did))
+                pdf_res = export_studio_pdf(meta, items, Path(tmp) / "studio.pdf")
+                self.assertTrue(pdf_res["glyph_check"]["ok"])
+                docx_res = export_studio_docx(meta, items, Path(tmp) / "studio.docx")
+                self.assertTrue(Path(docx_res["path"]).exists())
+                mj_res = export_studio_markdown_and_json(meta, items, Path(tmp))
+                self.assertTrue(Path(mj_res["md_path"]).exists())
+                self.assertTrue(Path(mj_res["json_path"]).exists())
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

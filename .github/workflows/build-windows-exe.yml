@@ -52,9 +52,12 @@ jobs:
             --collect-data customtkinter `
             --collect-data certifi `
             --collect-data reportlab `
+            --collect-data docx `
             --collect-all trafilatura `
             --collect-all htmldate `
             --collect-all charset_normalizer `
+            --hidden-import docx `
+            --hidden-import PIL `
             --hidden-import defusedxml `
             --hidden-import defusedxml.ElementTree `
             --hidden-import pymupdf `

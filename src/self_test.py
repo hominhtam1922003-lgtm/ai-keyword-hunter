@@ -298,6 +298,146 @@ def _check_v49_db_actor_and_schema() -> str:
     return "ok"
 
 
+def _check_v59_asset_vault_and_researcher() -> str:
+    import io as _io
+    import docx as python_docx
+    from src.asset_resolver import detect_verified_asset_ext, resolve_assets_from_html, rewrite_google_drive_url
+    from src.config import normalize_score_threshold
+    from src.keyword_researcher import generate_tiered_keywords, strict_topic_guard
+
+    if not is_public_ip("64:ff9b::6703:f55c"):
+        raise RuntimeError("NAT64 embedding public IPv4 103.3.245.92 was wrongly blocked")
+    if is_public_ip("64:ff9b::7f00:1") or is_public_ip("64:ff9b::a9fe:a9fe"):
+        raise RuntimeError("NAT64 embedding loopback/metadata was wrongly allowed")
+    # Unified 1-10 scale: legacy 65.0 auto-migrates to 6.5
+    if normalize_score_threshold(65.0) != 6.5 or normalize_score_threshold(6.5) != 6.5:
+        raise RuntimeError("Score threshold 1-10 migration mismatch")
+
+    # Asset resolver: PDF, DOCX, Google Drive direct rewrite & real magic bytes
+    gd = rewrite_google_drive_url("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view?usp=sharing")
+    if gd != "https://drive.google.com/uc?export=download&id=1AbCdEfGhIjKlMnOpQrStUvWxYz":
+        raise RuntimeError(f"GDrive rewrite failed: {gd}")
+    assets = resolve_assets_from_html(
+        '<a href="/files/de-thi.docx">DOCX</a><iframe src="/docs/de.pdf"></iframe>'
+        '<a href="https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view">GD</a>',
+        "https://vietjack.com/toan-10/",
+    )
+    if len(assets) < 3 or assets[0].kind != "docx":
+        raise RuntimeError(f"Asset resolver mismatch: {assets}")
+
+    # In-memory DOCX magic check + Multi-format vault dedupe (DOCX > Web)
+    buf = _io.BytesIO()
+    d = python_docx.Document()
+    d.add_paragraph("Đề thi học kì 1 Toán lớp 10 có đáp án chi tiết và bảng phân tích chuyên đề vectơ, tập hợp, mệnh đề, hệ thức lượng tam giác chuẩn GDPT 2018.")
+    d.save(buf)
+    docx_bytes = buf.getvalue()
+    if detect_verified_asset_ext(docx_bytes) != "docx":
+        raise RuntimeError("DOCX magic byte verification failed")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = HunterDB(Path(tmp) / "hunter.db", backups_dir=Path(tmp) / "backups", originals_dir=Path(tmp) / "originals")
+        try:
+            body_txt = "Đề thi học kì 1 Toán lớp 10 có đáp án chi tiết và bảng phân tích chuyên đề vectơ, tập hợp, mệnh đề, hệ thức lượng tam giác chuẩn GDPT 2018. " * 2
+            r_web = db.save_vault_original("https://a.example/toan10", raw_bytes=b"<html>web</html>", file_ext="html", text_content=body_txt, source_type="web", topic_group="toan10")
+            r_doc = db.save_vault_original("https://b.example/toan10.docx", raw_bytes=docx_bytes, file_ext="docx", text_content=body_txt, source_type="docx", topic_group="toan10")
+            if r_web["variant_group_id"] != r_doc["variant_group_id"] or not r_doc["is_primary_variant"]:
+                raise RuntimeError("Multi-format vault dedupe failed to promote DOCX over Web")
+            if not Path(r_doc["local_file_path"]).exists():
+                raise RuntimeError("DOCX original file not written to originals/")
+            del_res = db.delete_document_with_files(r_doc["doc_id"])
+            if not del_res["deleted"] or Path(r_doc["local_file_path"]).exists():
+                raise RuntimeError("delete_document_with_files failed to remove physical file")
+        finally:
+            db.close()
+
+    kws, meta = generate_tiered_keywords("ôn thi học kì 1 lớp 10", tier="all")
+    if len(kws) < 150 or meta.get("grade") != 10:
+        raise RuntimeError(f"Keyword researcher produced {len(kws)} keywords")
+    ok_bad, _ = strict_topic_guard("https://vndoc.com/de-thi-toan-lop-1-hk1", "Đề thi Toán lớp 1", "ôn thi học kì 1 lớp 10")
+    ok_en, _ = strict_topic_guard("https://en.wikipedia.org/wiki/On_This_Winter's_Night", "On This Winter's Night", "ôn thi học kì 1 lớp 10")
+    ok_good, _ = strict_topic_guard("https://vietjack.com/de-thi-toan-lop-10-hk1", "Đề thi Toán lớp 10 học kì 1", "ôn thi học kì 1 lớp 10")
+    if ok_bad or ok_en or not ok_good:
+        raise RuntimeError(f"Strict topic guard failed: bad={ok_bad}, en={ok_en}, good={ok_good}")
+    return f"ok ({len(kws)} kws, vault+docx+gdrive)"
+
+
+def _check_v59_m2_m3_studio_pipeline() -> str:
+    from PIL import Image as PILImage
+    from src.debrander import debrand_text
+    from src.docx_parser import omml_to_text
+    from src.exam_splitter import split_exam_questions
+    from src.studio_editor import find_duplicate_draft_items, verify_arithmetic_claims_ast, verify_numeric_and_answer_lock
+    from src.studio_exporters import choose_option_grid_columns, export_studio_docx, export_studio_pdf
+    from xml.etree import ElementTree as ET
+
+    # 1. OMML fraction -> (x+1)/(2)
+    omml = ET.fromstring(
+        '<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">'
+        "<m:f><m:num><m:r><m:t>x+1</m:t></m:r></m:num><m:den><m:r><m:t>2</m:t></m:r></m:den></m:f>"
+        "</m:oMath>"
+    )
+    if omml_to_text(omml) != "(x+1)/(2)":
+        raise RuntimeError(f"OMML parse mismatch: {omml_to_text(omml)}")
+
+    # 2. ExamSplitter GDPT 2018 + Atomic QA Binding
+    exam_txt = (
+        "PHẦN I. TRẮC NGHIỆM\n"
+        "Câu 1. Giá trị của 2 + 3 bằng bao nhiêu?\n"
+        "A. 4   B. 5   C. 6   D. 7\n"
+        "Câu 2. Cho mệnh đề P: 'Từ Câu 1 suy ra x > 0'. Tìm mệnh đề đúng.\n"
+        "a) x dương\nb) x âm\nc) x bằng 0\nd) x lớn hơn 5\n"
+        "BẢNG ĐÁP ÁN\n"
+        "1.B  2.ĐSSS\n"
+    )
+    units = split_exam_questions(exam_txt)
+    if len(units) != 2 or units[0].answer_key != "B" or units[1].question_type != "TRUE_FALSE_4":
+        raise RuntimeError(f"ExamSplitter mismatch: {units}")
+
+    # 3. De-brander Diff + Numeric-Lock + AST check + Draft Deduper
+    clean, rm = debrand_text("https://vietjack.com/de-thi\nCâu 1. Tính 1500 + 2500.", custom_terms=["Thầy ABC"])
+    if not rm or "1500" not in clean:
+        raise RuntimeError("De-brander failed")
+    if verify_numeric_and_answer_lock("Tính 15 + 25 = 40", "Tính 15 + 30 = 45", "A", "A")["ok"]:
+        raise RuntimeError("Numeric-Lock failed to catch altered numbers")
+    if not verify_arithmetic_claims_ast("Ta có 2 + 3 * 4 = 20"):
+        raise RuntimeError("AST arithmetic checker missed wrong calculation")
+    dups = find_duplicate_draft_items(
+        [
+            {"item_id": "1", "position": 0, "question_text": "Tìm tập xác định của hàm số bậc hai trên tập số thực lớp 10 học kì 1."},
+            {"item_id": "2", "position": 1, "question_text": "Tìm tập xác định của hàm số bậc hai trên tập số thực lớp 10 học kì 1."},
+        ]
+    )
+    if not dups:
+        raise RuntimeError("Draft Question Deduper missed duplicate")
+
+    # 4. Smart Option Grid + ReportLab A4 VN PDF (PyMuPDF glyph verify) + Word DOCX + embedded diagram
+    if choose_option_grid_columns(["A. 1", "B. 2", "C. 3", "D. 4"]) != 4:
+        raise RuntimeError("Smart Option Grid 4-col mismatch")
+    with tempfile.TemporaryDirectory() as tmp:
+        img_p = Path(tmp) / "fig.png"
+        PILImage.new("RGB", (120, 60), color=(40, 90, 160)).save(str(img_p))
+        items = [
+            {
+                "question_type": u.question_type,
+                "question_text": u.question_text,
+                "edited_text": u.question_text,
+                "options": u.options,
+                "image_paths": [str(img_p)] if idx == 0 else [],
+                "answer_key": u.answer_key,
+                "solution_text": "Lời giải chuẩn tiếng Việt có dấu đầy đủ.",
+            }
+            for idx, u in enumerate(units)
+        ]
+        meta = {"title": "Đề Thi Toán Lớp 10 — Học Kì 1", "org_name": "Xưởng Biên Soạn", "watermark_text": "BẢN MẪU"}
+        pdf_res = export_studio_pdf(meta, items, Path(tmp) / "out.pdf")
+        if not pdf_res["glyph_check"]["ok"]:
+            raise RuntimeError(f"PDF glyph verification failed: {pdf_res}")
+        docx_res = export_studio_docx(meta, items, Path(tmp) / "out.docx")
+        if not Path(docx_res["path"]).exists():
+            raise RuntimeError("DOCX export failed")
+    return "ok (omml+split+debrand+lock+ast+pdf+docx)"
+
+
 CHECKS = (
     ("certifi_bundle", _check_certifi_bundle),
     ("pymupdf_memory_pdf", _check_pymupdf_memory_pdf),
@@ -313,6 +453,8 @@ CHECKS = (
     ("grounding_audit", _check_grounding_audit),
     ("v49_redos_guard", _check_v49_redos_and_tarpit),
     ("v49_db_actor_and_schema", _check_v49_db_actor_and_schema),
+    ("v59_asset_vault_and_researcher", _check_v59_asset_vault_and_researcher),
+    ("v59_m2_m3_studio_pipeline", _check_v59_m2_m3_studio_pipeline),
     ("multiprocessing_worker_ipc", _check_multiprocessing_worker_ipc),
 )
 
@@ -331,7 +473,7 @@ def run_self_test(output_path: str | Path | None = None) -> tuple[bool, dict[str
             results[name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}", "elapsed_ms": round((time.perf_counter() - c0) * 1000, 1)}
 
     report = {
-        "app": "AI Keyword Hunter v49.0 (M1)",
+        "app": "AI Keyword Hunter Studio v59.0",
         "passed": all_ok,
         "total_checks": len(CHECKS),
         "failed_checks": [k for k, v in results.items() if not v["ok"]],

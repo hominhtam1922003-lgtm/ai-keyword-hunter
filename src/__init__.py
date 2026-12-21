@@ -1,3 +1,3 @@
-"""AI Keyword Hunter v49.0 package."""
+"""AI Keyword Hunter Studio v59.0 package."""
 
-__version__ = "49.0.0"
+__version__ = "59.0.0"

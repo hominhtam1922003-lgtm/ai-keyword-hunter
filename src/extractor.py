@@ -17,6 +17,7 @@ from urllib.parse import urljoin, urlparse
 import charset_normalizer
 from bs4 import BeautifulSoup, Tag
 
+from src.asset_resolver import resolve_assets_from_html
 from src.config import (
     IPC_DIR,
     IPC_POLL_SECONDS,
@@ -31,8 +32,10 @@ from src.config import (
 )
 from src.io_utils import atomic_write_json
 from src.security import (
+    DecompressionBombError,
     SSRFSecurityError,
     check_pdf_safety,
+    is_docx_bytes,
     is_pdf_bytes,
     safe_http_get,
     strip_hidden_html,
@@ -356,6 +359,8 @@ def _extract_pdf_bytes(raw_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> dict
 
         return {
             "source_type": src_type,
+            "file_ext": "pdf",
+            "page_count": total_pages,
             "title": title,
             "text": full_text[:MAX_STORED_CONTENT_CHARS],
             "page_triage": triage,
@@ -365,9 +370,32 @@ def _extract_pdf_bytes(raw_bytes: bytes, max_pages: int = MAX_PDF_PAGES) -> dict
             "license_hint": "",
             "link_density": 0.0,
             "outlinks": [],
+            "asset_links": [],
         }
     finally:
         doc.close()
+
+
+def _extract_docx_bytes(raw_bytes: bytes) -> dict[str, Any]:
+    """Extract text, tables, and OMML math equations from .docx bytes via docx_parser."""
+    from src.docx_parser import parse_docx_bytes
+
+    parsed = parse_docx_bytes(raw_bytes)
+    return {
+        "source_type": "docx",
+        "file_ext": "docx",
+        "page_count": int(parsed.get("page_count", 1)),
+        "has_omml_math": bool(parsed.get("has_omml_math", False)),
+        "title": str(parsed.get("title") or ""),
+        "text": str(parsed.get("text") or "")[:MAX_STORED_CONTENT_CHARS],
+        "published_at": None,
+        "date_confidence": "none",
+        "meta_robots": "",
+        "license_hint": "",
+        "link_density": 0.0,
+        "outlinks": [],
+        "asset_links": [],
+    }
 
 
 def _extract_html_text_structured(html: str, base_url: str) -> str:
@@ -527,6 +555,16 @@ def extract_from_response(
         res["last_modified"] = hdrs.get("last-modified", "")
         return res
 
+    if is_docx_bytes(raw_bytes, content_type):
+        res = _extract_docx_bytes(raw_bytes)
+        res["final_url"] = final_url
+        res["status_code"] = status_code
+        res["access_wall"] = False
+        res["wall_reason"] = "ok"
+        res["etag"] = hdrs.get("etag", "")
+        res["last_modified"] = hdrs.get("last-modified", "")
+        return res
+
     html, used_encoding = decode_html_tournament(raw_bytes, content_type=content_type)
     soup = BeautifulSoup(html, "lxml")
     text_preview = soup.get_text(" ", strip=True)[:8000]
@@ -553,12 +591,16 @@ def extract_from_response(
         _extract_html_metadata_and_outlinks(soup, html, final_url, keyword)
     )
     text = _extract_html_text_structured(html, final_url)
+    assets = resolve_assets_from_html(html, final_url, max_candidates=6)
+    asset_links = [{"url": a.url, "kind": a.kind, "title": a.label} for a in assets]
     return {
         "final_url": final_url,
         "status_code": status_code,
         "access_wall": False,
         "wall_reason": "ok",
         "source_type": "web",
+        "file_ext": "html",
+        "page_count": 1,
         "encoding": used_encoding,
         "title": title,
         "text": text,
@@ -568,6 +610,7 @@ def extract_from_response(
         "license_hint": license_hint,
         "link_density": link_density,
         "outlinks": outlinks,
+        "asset_links": asset_links,
         "etag": hdrs.get("etag", ""),
         "last_modified": hdrs.get("last-modified", ""),
     }
@@ -586,9 +629,13 @@ def _handle_worker_request(req: dict[str, Any]) -> dict[str, Any]:
 
     url = str(req["url"])
     keyword = str(req.get("keyword", ""))
-    strict_pinning = bool(req.get("strict_pinning", True))
-    is_pdf_hint = url.lower().split("?", 1)[0].endswith(".pdf") or req.get("source_type") == "pdf"
-    max_bytes = MAX_PDF_BYTES if is_pdf_hint else MAX_HTML_BYTES
+    strict_pinning = bool(req.get("strict_pinning", False))
+    is_bin_hint = (
+        url.lower().split("?", 1)[0].endswith((".pdf", ".docx"))
+        or "drive.google.com/uc" in url.lower()
+        or req.get("source_type") in ("pdf", "docx")
+    )
+    max_bytes = MAX_PDF_BYTES if is_bin_hint else MAX_HTML_BYTES
     extra_headers: dict[str, str] = {}
     if req.get("etag"):
         extra_headers["If-None-Match"] = str(req["etag"])
@@ -612,9 +659,16 @@ def _handle_worker_request(req: dict[str, Any]) -> dict[str, Any]:
             keyword=keyword,
             response_headers=resp_hdrs,
         )
+        # Persist raw original bytes into IPC staging file if requested (avoids JSON bloat for PDFs/DOCX)
+        raw_stage_dir = req.get("raw_stage_dir")
+        if raw_stage_dir and raw_bytes and not data.get("access_wall") and not data.get("not_modified"):
+            stage_path = Path(str(raw_stage_dir)) / f"raw_{req.get('job_uuid', uuid.uuid4().hex)}.bin"
+            stage_path.parent.mkdir(parents=True, exist_ok=True)
+            stage_path.write_bytes(raw_bytes)
+            data["raw_stage_path"] = str(stage_path)
         return {"ok": True, "job_uuid": req.get("job_uuid", ""), "data": data}
-    except SSRFSecurityError as exc:
-        return {"ok": False, "job_uuid": req.get("job_uuid", ""), "error_kind": "security", "error": str(exc)}
+    except (SSRFSecurityError, DecompressionBombError) as exc:
+        return {"ok": False, "job_uuid": req.get("job_uuid", ""), "error_kind": "security", "error": f"{type(exc).__name__}: {exc}"}
     except Exception as exc:
         return {"ok": False, "job_uuid": req.get("job_uuid", ""), "error_kind": "runtime", "error": f"{type(exc).__name__}: {exc}"}
 
@@ -783,12 +837,13 @@ class ExtractorPool:
         self,
         url: str,
         keyword: str,
-        strict_pinning: bool = True,
+        strict_pinning: bool = False,
         source_type: str = "web",
         timeout: int | None = None,
         etag: str = "",
         last_modified: str = "",
         stop_event: threading.Event | None = None,
+        save_raw: bool = True,
     ) -> dict[str, Any]:
         return self._dispatch(
             {
@@ -799,6 +854,7 @@ class ExtractorPool:
                 "source_type": source_type,
                 "etag": etag,
                 "last_modified": last_modified,
+                "raw_stage_dir": str(self.ipc_dir) if save_raw else "",
             },
             timeout=timeout,
             stop_event=stop_event,

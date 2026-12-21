@@ -15,12 +15,12 @@ from typing import Any
 
 from src.io_utils import atomic_write_json
 
-APP_NAME = "AI Keyword Hunter"
-APP_VERSION = "49.0"
+APP_NAME = "AI Keyword Hunter Studio"
+APP_VERSION = "59.0"
 
 # Pipeline/index schema version tags for parity and invalidation
-CHUNKER_VER = "v49.1"
-TOKENIZER_VER = "v49.1"
+CHUNKER_VER = "v59.1"
+TOKENIZER_VER = "v59.1"
 
 RESOLUTION_BUCKETS: tuple[str, ...] = (
     "SOLVED_DETERMINISTIC",
@@ -83,11 +83,11 @@ SIMHASH_MAX_HAMMING = 6
 ENTITY_DIFF_JACCARD_MAX = 0.40
 LSH_BAND_BITS: tuple[int, ...] = (9, 9, 9, 9, 9, 9, 10)  # sum = 64
 
-# Synthesis & retention
+# Synthesis & retention (unified 1-10 score scale; legacy >10 values auto-migrate e.g. 65.0 -> 6.5)
 MAX_SYNTH_SOURCES = 12
 MAX_SOURCES_PER_DOMAIN = 3
 DEFAULT_CONTENT_TTL_DAYS = 30
-DEFAULT_SCORE_THRESHOLD = 65.0
+DEFAULT_SCORE_THRESHOLD = 6.5
 DEFAULT_MAX_AGE_DAYS = 0
 
 SCORING_PROFILES: dict[str, dict[str, float]] = {
@@ -156,7 +156,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "blocked_domains": list(DEFAULT_BLOCKED_DOMAINS),
     "allowed_domains": [],
     "trusted_suffixes": list(DEFAULT_TRUSTED_SUFFIXES),
-    "strict_ssrf_pinning": True,
+    "strict_ssrf_pinning": False,  # Standard Safe Mode by default; toggle Strict IP Pinning in Tab 4
+    "only_download_originals": True,
+    "prefer_assets": True,
     "duplicate_cosine_threshold": DUPLICATE_COSINE_THRESHOLD,
     "containment_threshold": CONTAINMENT_THRESHOLD,
     "simhash_max_hamming": SIMHASH_MAX_HAMMING,
@@ -215,6 +217,7 @@ LOGS_DIR: Path = DATA_DIR / "logs"
 LOG_FILE: Path = LOGS_DIR / "hunter.log"
 METRICS_FILE: Path = LOGS_DIR / "runs_metrics.jsonl"
 EXPORTS_DIR: Path = DATA_DIR / "exports"
+ORIGINALS_DIR: Path = DATA_DIR / "originals"
 
 
 def ensure_directories(base_dir: Path | None = None) -> dict[str, Path]:
@@ -229,8 +232,9 @@ def ensure_directories(base_dir: Path | None = None) -> dict[str, Path]:
         "log_file": root / "logs" / "hunter.log",
         "metrics_file": root / "logs" / "runs_metrics.jsonl",
         "exports": root / "exports",
+        "originals": root / "originals",
     }
-    for key in ("data", "ipc", "backups", "logs", "exports"):
+    for key in ("data", "ipc", "backups", "logs", "exports", "originals"):
         paths[key].mkdir(parents=True, exist_ok=True)
     return paths
 
@@ -274,14 +278,30 @@ def update_chars_per_token_ema(current_ema: float, observed: float, alpha: float
 
 
 def compute_weighted_score(rubric: dict[str, Any], profile_name: str) -> float:
+    """Compute unified 0..10 score from 4D rubric dimensions (auto-scales legacy 0..100 values)."""
     weights = SCORING_PROFILES.get(profile_name, SCORING_PROFILES["Tổng quát"])
     total = 0.0
     for dim, weight in weights.items():
         raw = float(rubric.get(dim, 0.0) or 0.0)
-        normalized = raw * 10.0 if raw <= 10.0 else raw
-        normalized = max(0.0, min(100.0, normalized))
+        normalized = (raw / 10.0) if raw > 10.0 else raw
+        normalized = max(0.0, min(10.0, normalized))
         total += normalized * weight
     return round(total, 2)
+
+
+def normalize_score_threshold(value: Any, default: float = DEFAULT_SCORE_THRESHOLD) -> float:
+    """Normalize threshold onto unified 1..10 scale (auto-migrates legacy >10 values e.g. 65.0 -> 6.5)."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if num > 10.0:
+        migrated = round(min(10.0, num / 10.0), 2)
+        logging.getLogger("hunter").warning(
+            "Migrated score_threshold from 0-100 scale (%s) to unified 1-10 scale (%s)", num, migrated
+        )
+        return migrated
+    return max(0.0, min(10.0, round(num, 2)))
 
 
 def normalize_domain_list(items: list[str] | str | None) -> list[str]:
@@ -374,7 +394,8 @@ def load_settings(path: Path | None = None) -> dict[str, Any]:
         merged["trusted_suffixes"] = normalize_domain_list(merged.get("trusted_suffixes"))
         merged["ollama_allowlist"] = normalize_hostport_list(merged.get("ollama_allowlist"))
         merged["searxng_allowlist"] = normalize_hostport_list(merged.get("searxng_allowlist"))
-        merged["strict_ssrf_pinning"] = bool(merged.get("strict_ssrf_pinning", True))
+        merged["strict_ssrf_pinning"] = bool(merged.get("strict_ssrf_pinning", False))
+        merged["score_threshold"] = normalize_score_threshold(merged.get("score_threshold", DEFAULT_SCORE_THRESHOLD))
         merged["chars_per_token_ema"] = clamp_chars_per_token(
             merged.get("chars_per_token_ema", DEFAULT_CHARS_PER_TOKEN)
         )
@@ -394,7 +415,8 @@ def save_settings(settings: dict[str, Any], path: Path | None = None) -> Path:
     merged["trusted_suffixes"] = normalize_domain_list(merged.get("trusted_suffixes"))
     merged["ollama_allowlist"] = normalize_hostport_list(merged.get("ollama_allowlist"))
     merged["searxng_allowlist"] = normalize_hostport_list(merged.get("searxng_allowlist"))
-    merged["strict_ssrf_pinning"] = bool(merged.get("strict_ssrf_pinning", True))
+    merged["strict_ssrf_pinning"] = bool(merged.get("strict_ssrf_pinning", False))
+    merged["score_threshold"] = normalize_score_threshold(merged.get("score_threshold", DEFAULT_SCORE_THRESHOLD))
     merged["chars_per_token_ema"] = clamp_chars_per_token(
         merged.get("chars_per_token_ema", DEFAULT_CHARS_PER_TOKEN)
     )
