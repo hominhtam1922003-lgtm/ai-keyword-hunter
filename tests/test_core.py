@@ -879,6 +879,48 @@ class TestStudioM2M3(unittest.TestCase):
                 sampled = sample_exam_from_bank(raw_bank, target_count=2, only_mcq=True, require_answer=True, drop_missing_figure=True, seed=42)
                 self.assertEqual(len(sampled), 2)
                 self.assertTrue(all(x["answer_key"] == "B" for x in sampled))
+
+                # Verify Smart Exam Compiler: PUA/tofu math sanitizer, vertical-math & landing-page rejection, GDPT 2018 assembly
+                from src.exam_compiler import compile_structured_exam, sanitize_math_and_pua_text
+
+                s_txt, bad_cnt = sanitize_math_and_pua_text("Cho \U0001d465 \uf0ce R, 2 \uf02b 3 \uf03d 5, a \uf0a3 b.")
+                self.assertEqual(bad_cnt, 0)
+                self.assertIn("x ∈ R", s_txt)
+                self.assertIn("2 + 3 = 5", s_txt)
+                self.assertIn("a ≤ b", s_txt)
+
+                dirty_bank = raw_bank + [
+                    {
+                        "item_id": "broken_vert",
+                        "question_type": "MCQ_4",
+                        "edited_text": "Tọa độ vectơ là:\n\uf0e9\n2;\n1;\n3\n\uf0eb\n.\nA.\n\uf0e9\n1\n2",
+                        "options_json": '["A. 1", "B. 2", "C. 3", "D. 4"]',
+                        "answer_key": "A",
+                    },
+                    {
+                        "item_id": "landing_tool",
+                        "question_type": "ESSAY",
+                        "edited_text": "### Ngân hàng câu hỏi (Đề cương)\nTải file mẫu để soạn, sau đó tải file .docx của bạn lên để hệ thống lấy câu hỏi.",
+                        "answer_key": "",
+                    },
+                    {
+                        "item_id": "tf_clean",
+                        "question_type": "TRUE_FALSE_4",
+                        "edited_text": "Cho hàm số y = x^2 - 4x + 3. Xét tính đúng sai của các mệnh đề sau:",
+                        "options_json": '["a) Đỉnh parabol là (2; -1)", "b) Hàm số đồng biến trên (2; +∞)", "c) Giá trị nhỏ nhất là -1", "d) Đồ thị đi qua (0; 0)"]',
+                        "answer_key": "ĐĐĐS",
+                    },
+                ]
+                compiled = compile_structured_exam(dirty_bank, preset_key="GDPT_2018_CHUAN", subject_filter="Tổng hợp nhiều môn")
+                c_ids = {x["item_id"] for x in compiled["items"]}
+                self.assertNotIn("junk_matrix", c_ids)
+                self.assertNotIn("broken_vert", c_ids)
+                self.assertNotIn("landing_tool", c_ids)
+                self.assertNotIn("q_fig", c_ids)
+                self.assertIn("q_good_1", c_ids)
+                self.assertIn("q_good_2", c_ids)
+                self.assertIn("tf_clean", c_ids)
+                self.assertGreaterEqual(compiled["stats"]["rejected_junk_or_broken"], 4)
             finally:
                 db.close()
 

@@ -10,6 +10,7 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from src.debrander import debrand_text
+from src.exam_compiler import sanitize_math_and_pua_text
 from src.io_utils import atomic_write_json, atomic_write_text, safe_windows_slug
 from src.text_utils import normalize_nfc
 
@@ -75,11 +76,13 @@ def verify_pdf_vietnamese_glyphs(pdf_path: Path | str) -> dict[str, Any]:
     try:
         full_text = "\n".join(doc[i].get_text() for i in range(len(doc)))
         bad_repl = full_text.count("\ufffd")
+        bad_pua = sum(1 for ch in full_text if (0xE000 <= ord(ch) <= 0xF8FF) or (0x1D400 <= ord(ch) <= 0x1D7FF))
         return {
-            "ok": (bad_repl == 0 and len(full_text.strip()) > 0),
+            "ok": (bad_repl == 0 and bad_pua == 0 and len(full_text.strip()) > 0),
             "pages": len(doc),
             "chars": len(full_text),
             "replacement_chars": bad_repl,
+            "pua_tofu_chars": bad_pua,
         }
     finally:
         doc.close()
@@ -98,6 +101,15 @@ def _parse_json_list(val: Any) -> list[str]:
     return []
 
 
+def _pdf_rich_escape(text: str) -> str:
+    """XML-escape text for ReportLab and render typographic <sub>/<super> markers cleanly (zero □ tofu)."""
+    s, _ = sanitize_math_and_pua_text(text, keep_sub_sup_tags=True)
+    esc = xml_escape(_wrap_long_urls(s))
+    esc = re.sub(r"\x01SUB([^\x02]+)\x02", r"<sub>\1</sub>", esc)
+    esc = re.sub(r"\x01SUP([^\x02]+)\x02", r"<super>\1</super>", esc)
+    return esc.replace("\n", "<br/>")
+
+
 def _wrap_long_urls(text: str, width: int = 55) -> str:
     def _brk(m: re.Match[str]) -> str:
         u = m.group(0)
@@ -106,11 +118,28 @@ def _wrap_long_urls(text: str, width: int = 55) -> str:
     return re.sub(r"https?://\S{45,}", _brk, text)
 
 
+def _section_group_for_qtype(qtype: str) -> str:
+    qt = (qtype or "ESSAY").upper()
+    if qt == "MCQ_4":
+        return "MCQ"
+    if qt == "TRUE_FALSE_4":
+        return "TF"
+    return "SHORT"
+
+
+_SECTION_TITLES: dict[str, tuple[str, str]] = {
+    "MCQ": ("CÂU TRẮC NGHIỆM NHIỀU PHƯƠNG ÁN LỰA CHỌN", "Mỗi câu hỏi thí sinh chỉ chọn một phương án đúng nhất."),
+    "TF": ("CÂU TRẮC NGHIỆM ĐÚNG SAI", "Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn Đúng hoặc Sai."),
+    "SHORT": ("CÂU TRẢ LỜI NGẮN / TỰ LUẬN ÔN TẬP", "Trình bày ngắn gọn, rõ ràng hoặc điền kết quả chính xác."),
+}
+_ROMAN = ("I", "II", "III", "IV")
+
+
 def _debrand_items_for_export(
     draft_meta: dict[str, Any],
     draft_items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Automatically apply debrand_text with draft_meta['custom_remove_terms_json'] before every export."""
+    """Automatically de-brand AND sanitize Symbol/MathType PUA glyphs before every export (zero tofu boxes)."""
     terms = _parse_json_list(draft_meta.get("custom_remove_terms_json") or draft_meta.get("custom_remove_terms"))
     cleaned_items: list[dict[str, Any]] = []
     for raw in draft_items:
@@ -119,10 +148,16 @@ def _debrand_items_for_export(
             val = str(it.get(fld) or "")
             if val:
                 c_val, _rm = debrand_text(val, custom_terms=terms)
+                c_val, _pua = sanitize_math_and_pua_text(c_val)
                 it[fld] = c_val
         opts = _parse_json_list(it.get("options_json") or it.get("options"))
-        if opts and terms:
-            c_opts = [debrand_text(o, custom_terms=terms)[0] for o in opts]
+        if opts:
+            c_opts = []
+            for o in opts:
+                co, _rmo = debrand_text(o, custom_terms=terms) if terms else (o, [])
+                co, _puo = sanitize_math_and_pua_text(co)
+                if co.strip():
+                    c_opts.append(co)
             it["options"] = c_opts
             it["options_json"] = json.dumps(c_opts, ensure_ascii=False)
         cleaned_items.append(it)
@@ -204,12 +239,35 @@ def export_studio_pdf(
     if org_name:
         story.append(Paragraph(xml_escape(org_name), st_org))
     story.append(Paragraph(xml_escape(title), st_title))
-    story.append(Spacer(1, 4 * mm))
+    st_sub = ParagraphStyle("VNSub", fontName="VNFont", fontSize=9.5, leading=13, alignment=1, textColor=colors.HexColor("#555555"), spaceAfter=8)
+    story.append(
+        Paragraph(
+            xml_escape(f"Tổng số: {len(draft_items)} câu  |  Họ và tên: ........................................  Lớp: ............"),
+            st_sub,
+        )
+    )
+    story.append(Spacer(1, 2 * mm))
+
+    st_sec = ParagraphStyle("VNSec", fontName="VNFont-Bold", fontSize=11.5, leading=16, textColor=colors.HexColor("#1B365D"), spaceBefore=8, spaceAfter=2)
+    st_sec_sub = ParagraphStyle("VNSecSub", fontName="VNFont-Italic", fontSize=9.5, leading=13, textColor=colors.HexColor("#555555"), spaceAfter=6)
 
     seen_contexts: set[str] = set()
     renumbered_answers: list[tuple[int, str, str]] = []
+    distinct_groups = {_section_group_for_qtype(str(x.get("question_type") or "ESSAY")) for x in draft_items}
+    emit_sections = len(distinct_groups) >= 2 or (len(draft_items) >= 10 and "MCQ" in distinct_groups)
+    cur_sec_grp = ""
+    sec_num = 0
 
     for new_idx, item in enumerate(draft_items, start=1):
+        if emit_sections:
+            grp = _section_group_for_qtype(str(item.get("question_type") or "ESSAY"))
+            if grp != cur_sec_grp:
+                cur_sec_grp = grp
+                sec_title, sec_hint = _SECTION_TITLES[grp]
+                roman = _ROMAN[sec_num] if sec_num < len(_ROMAN) else str(sec_num + 1)
+                sec_num += 1
+                story.append(Paragraph(f"PHẦN {roman}. {xml_escape(sec_title)}", st_sec))
+                story.append(Paragraph(xml_escape(sec_hint), st_sec_sub))
         ctx_id = str(item.get("shared_context_id") or "")
         ctx_txt = normalize_nfc(str(item.get("shared_context_text") or "")).strip()
         if ctx_id and ctx_txt and ctx_id not in seen_contexts:
@@ -224,7 +282,7 @@ def export_studio_pdf(
         renumbered_answers.append((new_idx, ans_key, sol_txt))
 
         block: list[Any] = [
-            Paragraph(f"<b>Câu {new_idx}.</b> {xml_escape(_wrap_long_urls(q_text)).replace(chr(10), '<br/>')}", st_body)
+            Paragraph(f"<b>Câu {new_idx}.</b> {_pdf_rich_escape(q_text)}", st_body)
         ]
 
         # Embed question diagrams scaled <= 75% printable width
@@ -248,11 +306,11 @@ def export_studio_pdf(
             cols = choose_option_grid_columns(options)
             if cols == 1:
                 for opt in options:
-                    block.append(Paragraph(xml_escape(opt), st_body))
+                    block.append(Paragraph(_pdf_rich_escape(opt), st_body))
             else:
                 rows_grid: list[list[Any]] = []
                 for i in range(0, len(options), cols):
-                    chunk = [Paragraph(xml_escape(o), st_body) for o in options[i : i + cols]]
+                    chunk = [Paragraph(_pdf_rich_escape(o), st_body) for o in options[i : i + cols]]
                     while len(chunk) < cols:
                         chunk.append(Paragraph("", st_body))
                     rows_grid.append(chunk)
@@ -431,10 +489,35 @@ def export_studio_docx(
         trPr = row._tr.get_or_add_trPr()
         trPr.append(OxmlElement("w:cantSplit"))
 
+    p_sub = doc.add_paragraph()
+    p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_sub = p_sub.add_run(f"Tổng số: {len(draft_items)} câu  |  Họ và tên: ........................................  Lớp: ............")
+    r_sub.italic = True
+    r_sub.font.size = Pt(10)
+
     seen_contexts: set[str] = set()
     renumbered_answers: list[tuple[int, str, str]] = []
+    distinct_groups = {_section_group_for_qtype(str(x.get("question_type") or "ESSAY")) for x in draft_items}
+    emit_sections = len(distinct_groups) >= 2 or (len(draft_items) >= 10 and "MCQ" in distinct_groups)
+    cur_sec_grp = ""
+    sec_num = 0
 
     for new_idx, item in enumerate(draft_items, start=1):
+        if emit_sections:
+            grp = _section_group_for_qtype(str(item.get("question_type") or "ESSAY"))
+            if grp != cur_sec_grp:
+                cur_sec_grp = grp
+                sec_title, sec_hint = _SECTION_TITLES[grp]
+                roman = _ROMAN[sec_num] if sec_num < len(_ROMAN) else str(sec_num + 1)
+                sec_num += 1
+                p_sec = doc.add_paragraph()
+                r_sec = p_sec.add_run(f"PHẦN {roman}. {sec_title}")
+                r_sec.bold = True
+                r_sec.font.size = Pt(12)
+                p_sh = doc.add_paragraph()
+                r_sh = p_sh.add_run(sec_hint)
+                r_sh.italic = True
+                r_sh.font.size = Pt(10)
         ctx_id = str(item.get("shared_context_id") or "")
         ctx_txt = normalize_nfc(str(item.get("shared_context_text") or "")).strip()
         if ctx_id and ctx_txt and ctx_id not in seen_contexts:

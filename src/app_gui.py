@@ -37,6 +37,7 @@ from src.config import (
 from src.db import HunterDB, read_content
 from src.debrander import debrand_pdf_pages, debrand_text
 from src.docx_parser import parse_docx_bytes
+from src.exam_compiler import EXAM_PRESETS, compile_structured_exam, detect_bank_subjects
 from src.exam_splitter import crop_pdf_question_images, parse_page_range, split_exam_questions
 from src.hunter import HunterPipeline
 from src.io_utils import cleanup_stale_files, safe_windows_slug
@@ -356,7 +357,7 @@ class HunterApp(ctk.CTk):
         ctk.CTkButton(ibar, text="Xóa chọn", width=76, fg_color="#9e2a2b", command=self._delete_selected_draft_item).pack(side="left", padx=2, pady=4)
         ctk.CTkButton(ibar, text="Xóa sạch", width=74, fg_color="#6e1d1e", command=self._clear_current_draft).pack(side="left", padx=2, pady=4)
         ctk.CTkButton(ibar, text="Chuẩn hóa & Lọc rác cả Giỏ", width=185, fg_color="#2563eb", command=self._on_batch_clean_draft).pack(side="left", padx=3, pady=4)
-        ctk.CTkButton(ibar, text="Bốc đề chuẩn (40/50 câu)...", width=180, fg_color="#0f766e", command=self._on_open_exam_builder_dialog).pack(side="left", padx=3, pady=4)
+        ctk.CTkButton(ibar, text="Tự tổng hợp Đề Chuẩn...", width=185, fg_color="#0f766e", command=self._on_open_exam_builder_dialog).pack(side="left", padx=3, pady=4)
 
         fbar = ctk.CTkFrame(left, fg_color="transparent")
         fbar.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 2))
@@ -1296,76 +1297,110 @@ class HunterApp(ctk.CTk):
         threading.Thread(target=_bg, daemon=True).start()
 
     def _on_open_exam_builder_dialog(self) -> None:
-        """Smart Exam Builder modal: pick 28/40/50/100 clean questions from a huge bank into a brand-new ready-to-export Draft."""
+        """Smart Auto-Compiler modal: automatically unpack, sanitize, score, pick by subject & GDPT 2018 structure."""
         snapshot = [dict(r) for r in self._draft_items_cache]
         if not snapshot:
-            messagebox.showinfo("Giỏ trống", "Cần có câu hỏi trong Giỏ trước khi bốc đề chuẩn.")
+            messagebox.showinfo("Giỏ trống", "Cần có câu hỏi/tài liệu trong Giỏ trước khi tự tổng hợp đề chuẩn.")
             return
         meta = self._save_draft_branding()
         terms = [x.strip() for x in self.ent_remove_terms.get().split(",") if x.strip()]
 
+        # Build source_doc_id -> subject map from SQLite jobs table
+        doc_subj_map: dict[str, str] = {}
+        try:
+            for r in self.db.query_readonly("SELECT doc_id, subject FROM jobs WHERE doc_id != ''"):
+                if r["subject"]:
+                    doc_subj_map[str(r["doc_id"])] = str(r["subject"])
+        except Exception:
+            pass
+        subj_list = detect_bank_subjects(snapshot, doc_subj_map)
+        subj_choices = ["Tự chọn môn nhiều câu nhất (AUTO)", "Tổng hợp nhiều môn"] + [f"{s} ({n} câu)" for s, n in subj_list if n >= 3]
+
         win = ctk.CTkToplevel(self)
-        win.title("Bốc Bộ Đề Chuẩn từ Ngân Hàng Câu Hỏi (0% AI)")
-        win.geometry("500x390")
+        win.title("Thuật Toán Tự Tổng Hợp Bộ Đề Ôn Chuẩn GDPT 2018 (0% AI)")
+        win.geometry("560x430")
         win.transient(self)
         win.grab_set()
 
         ctk.CTkLabel(
             win,
-            text=f"Ngân hàng hiện tại: {len(snapshot)} câu — chọn cấu hình bốc đề sạch sang Dự án mới:",
+            text=f"Kho thô hiện tại: {len(snapshot)} mục — thuật toán tự loại rác/ma trận/lỗi font □, chấm điểm chất lượng câu và dựng 1 bộ đề chuẩn:",
             font=ctk.CTkFont(weight="bold"),
-            wraplength=460,
+            wraplength=520,
         ).pack(anchor="w", padx=14, pady=(12, 8))
 
         r_name = ctk.CTkFrame(win, fg_color="transparent")
         r_name.pack(fill="x", padx=14, pady=4)
-        ctk.CTkLabel(r_name, text="Tên bộ đề mới:", width=110, anchor="w").pack(side="left")
+        ctk.CTkLabel(r_name, text="Tên bộ đề mới:", width=115, anchor="w").pack(side="left")
         ent_name = ctk.CTkEntry(r_name)
         org_lbl = str(meta.get("org_name") or "").strip()
-        ent_name.insert(0, f"Đề chuẩn 40 câu - {org_lbl}" if org_lbl else "Đề Ôn Tập Chuẩn 40 Câu")
+        ent_name.insert(0, f"ĐỀ ÔN THI CHUẨN GDPT 2018 — {org_lbl}" if org_lbl else "ĐỀ ÔN THI CHUẨN GDPT 2018")
         ent_name.pack(side="left", fill="x", expand=True)
 
-        r_cnt = ctk.CTkFrame(win, fg_color="transparent")
-        r_cnt.pack(fill="x", padx=14, pady=4)
-        ctk.CTkLabel(r_cnt, text="Số câu muốn bốc:", width=110, anchor="w").pack(side="left")
-        opt_cnt = ctk.CTkOptionMenu(r_cnt, values=["28", "40", "50", "80", "100", "150"], width=120)
-        opt_cnt.set("40")
-        opt_cnt.pack(side="left")
+        r_subj = ctk.CTkFrame(win, fg_color="transparent")
+        r_subj.pack(fill="x", padx=14, pady=4)
+        ctk.CTkLabel(r_subj, text="Chọn môn học:", width=115, anchor="w").pack(side="left")
+        opt_subj = ctk.CTkOptionMenu(r_subj, values=subj_choices, width=380)
+        opt_subj.set(subj_choices[0])
+        opt_subj.pack(side="left", fill="x", expand=True)
 
-        v_mcq = ctk.BooleanVar(value=True)
+        preset_labels = [v["label"] for v in EXAM_PRESETS.values()]
+        preset_key_by_label = {v["label"]: k for k, v in EXAM_PRESETS.items()}
+        r_pre = ctk.CTkFrame(win, fg_color="transparent")
+        r_pre.pack(fill="x", padx=14, pady=4)
+        ctk.CTkLabel(r_pre, text="Cấu trúc đề:", width=115, anchor="w").pack(side="left")
+        opt_preset = ctk.CTkOptionMenu(r_pre, values=preset_labels, width=380)
+        opt_preset.set(preset_labels[0])
+        opt_preset.pack(side="left", fill="x", expand=True)
+
         v_req_ans = ctk.BooleanVar(value=False)
-        v_pref_ans = ctk.BooleanVar(value=True)
         v_no_fig = ctk.BooleanVar(value=True)
-        v_shuf = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(win, text="BẮT BUỘC câu phải có Đáp án (nếu tắt sẽ tự ưu tiên câu có đáp án lên trước)", variable=v_req_ans).pack(anchor="w", padx=16, pady=(8, 4))
+        ctk.CTkCheckBox(win, text="Tự loại câu thiếu hình vẽ ('Dựa vào hình...', 'Quan sát bảng...') & công thức lỗi font □", variable=v_no_fig).pack(anchor="w", padx=16, pady=4)
 
-        ctk.CTkCheckBox(win, text="Chỉ lấy câu Trắc nghiệm (MCQ_4 / Đúng-Sai)", variable=v_mcq).pack(anchor="w", padx=16, pady=4)
-        ctk.CTkCheckBox(win, text="Ưu tiên câu đã có Đáp án & Lời giải lên trước", variable=v_pref_ans).pack(anchor="w", padx=16, pady=4)
-        ctk.CTkCheckBox(win, text="BẮT BUỘC phải có Đáp án (bỏ câu thiếu đáp án)", variable=v_req_ans).pack(anchor="w", padx=16, pady=4)
-        ctk.CTkCheckBox(win, text="Tự loại câu thiếu hình ('Dựa vào hình...', 'Quan sát bảng...')", variable=v_no_fig).pack(anchor="w", padx=16, pady=4)
-        ctk.CTkCheckBox(win, text="Xáo trộn ngẫu nhiên & trộn đều nhiều tài liệu nguồn", variable=v_shuf).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkLabel(
+            win,
+            text="Thuật toán tự động: (1) Tách lại các bài gom nguyên trang -> (2) Xóa bảng ma trận/thang điểm & công thức lỗi □ -> (3) Khử trùng -> (4) Phân PHẦN I (TN) / PHẦN II (Đúng-Sai) / PHẦN III (Tự luận) theo độ khó tăng dần.",
+            text_color="#9aa5b1",
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(8, 6))
 
         def _build() -> None:
-            target_n = int(opt_cnt.get() or "40")
-            new_title = ent_name.get().strip() or f"Đề chuẩn {target_n} câu"
+            preset_key = preset_key_by_label.get(opt_preset.get(), "GDPT_2018_CHUAN")
+            raw_subj = opt_subj.get()
+            if raw_subj.startswith("Tự chọn"):
+                subj_filter = "AUTO"
+            elif raw_subj == "Tổng hợp nhiều môn":
+                subj_filter = "Tổng hợp nhiều môn"
+            else:
+                subj_filter = raw_subj.split(" (", 1)[0].strip()
+            new_title = ent_name.get().strip() or "ĐỀ ÔN THI CHUẨN GDPT 2018"
             win.destroy()
-            self.lbl_draft_summary.configure(text=f"Đang bốc {target_n} câu sạch từ {len(snapshot)} câu...")
+            self.lbl_draft_summary.configure(text=f"Đang chạy thuật toán tổng hợp từ {len(snapshot)} mục...")
 
             def _bg() -> None:
-                picked = sample_exam_from_bank(
+                t0 = time.perf_counter()
+                compiled = compile_structured_exam(
                     snapshot,
-                    target_count=target_n,
-                    only_mcq=bool(v_mcq.get()),
-                    require_answer=bool(v_req_ans.get()),
-                    prefer_answer=bool(v_pref_ans.get()),
-                    drop_missing_figure=bool(v_no_fig.get()),
-                    shuffle=bool(v_shuf.get()),
+                    preset_key=preset_key,
+                    subject_filter=subj_filter,
+                    doc_subject_map=doc_subj_map,
                     custom_remove_terms=terms,
+                    require_answer=bool(v_req_ans.get()),
+                    drop_missing_figure=bool(v_no_fig.get()),
                 )
+                picked = compiled["items"]
+                st = compiled["stats"]
+                ms = (time.perf_counter() - t0) * 1000.0
                 if not picked:
-                    self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showwarning("Không đủ câu khớp", "Không tìm thấy câu nào khớp bộ lọc — thử bỏ tick 'Bắt buộc có đáp án' hoặc 'Chỉ lấy Trắc nghiệm'.")))
+                    self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showwarning("Không đủ câu sạch", "Không đủ câu sạch khớp điều kiện — thử bỏ tick 'Bắt buộc có đáp án' hoặc chọn 'Tổng hợp nhiều môn'.")))
                     return
+                final_title = new_title
+                if compiled["subject"] and compiled["subject"] != "Tổng hợp" and compiled["subject"].lower() not in final_title.lower():
+                    final_title = f"{final_title} — MÔN {compiled['subject'].upper()}"
                 new_did = self.db.create_draft(
-                    title=new_title,
+                    title=final_title,
                     org_name=str(meta.get("org_name") or ""),
                     logo_path=str(meta.get("logo_path") or ""),
                     watermark_text=str(meta.get("watermark_text") or ""),
@@ -1386,25 +1421,34 @@ class HunterApp(ctk.CTk):
                     }
                     for it in picked
                 ]
-                ins, _sk = self.db.add_draft_items_batch(new_did, batch_rows, dedupe_exact=True)
+                ins, _sk = self.db.add_draft_items_batch(new_did, batch_rows, dedupe_exact=False)
                 self._current_draft_id = new_did
-                self._append_log(f"[Bốc đề chuẩn] Đã tạo '{new_title}' gồm {ins} câu sạch (đã copy thương hiệu & logo).")
-                self.after(
-                    0,
-                    lambda: (
-                        self._refresh_draft_ui(),
-                        messagebox.showinfo("Bốc đề chuẩn thành công!", f"Đã tạo dự án mới '{new_title}' với {ins} câu sạch, sẵn sàng bấm Xuất PDF (A4) hoặc Xuất Word (.docx)!"),
-                    ),
+                msg = (
+                    f"Tổng hợp xong trong {ms:.0f}ms → Dự án mới '{final_title}':\n"
+                    f"• Tổng câu đề chuẩn: {ins} câu (TN: {st['selected_mcq']} | Đúng/Sai: {st['selected_tf']} | Tự luận: {st['selected_short_essay']})\n"
+                    f"• Có đáp án: {st['with_answer']} câu | Có lời giải: {st['with_solution']} câu\n"
+                    f"• Đã loại rác/ma trận/lỗi font □: {st['rejected_junk_or_broken']} mục | Khử trùng: {st['deduped_removed']}\n\n"
+                    "Bấm ngay 'Xuất PDF (A4)' hoặc 'Xuất Word (.docx)' để xuất bản sạch đẹp!"
                 )
+                self._append_log(f"[Tự tổng hợp] '{final_title}': {ins} câu sạch (loại {st['rejected_junk_or_broken']} rác/lỗi font, {ms:.0f}ms)")
+                self.after(0, lambda: (self._refresh_draft_ui(), messagebox.showinfo("Tổng hợp Bộ Đề Chuẩn thành công!", msg)))
 
             threading.Thread(target=_bg, daemon=True).start()
 
-        ctk.CTkButton(win, text="Tạo Bộ Đề Chuẩn & Chuyển Sang Dự Án Mới", fg_color="#1f7a3e", height=36, command=_build).pack(fill="x", padx=16, pady=(14, 10))
+        ctk.CTkButton(win, text="Chạy Thuật Toán Tự Tổng Hợp & Tạo Bộ Đề Chuẩn", fg_color="#1f7a3e", height=38, command=_build).pack(fill="x", padx=16, pady=(10, 12))
 
     def _on_export_studio_pdf(self) -> None:
         if not self._draft_items_cache:
             messagebox.showwarning("Giỏ trống", "Hãy thêm ít nhất 1 câu/tài liệu từ Kho vào Giỏ trước khi xuất.")
             return
+        if len(self._draft_items_cache) > 150:
+            if messagebox.askyesno(
+                "Giỏ đang chứa kho thô quá lớn",
+                f"Giỏ hiện có {len(self._draft_items_cache)} mục thô — xuất thẳng sẽ tạo file hàng trăm trang lẫn bảng ma trận/rác.\n\n"
+                "Mở 'Tự tổng hợp Đề Chuẩn' để thuật toán tự lọc rác và dựng 1 bộ đề 28–50 câu sạch đẹp trước khi xuất? (Khuyên dùng)",
+            ):
+                self._on_open_exam_builder_dialog()
+                return
         meta = self._save_draft_branding()
         items = [dict(r) for r in self._draft_items_cache]
         slug = safe_windows_slug(str(meta.get("title") or "tai_lieu"))
@@ -1426,6 +1470,14 @@ class HunterApp(ctk.CTk):
         if not self._draft_items_cache:
             messagebox.showwarning("Giỏ trống", "Hãy thêm ít nhất 1 câu/tài liệu từ Kho vào Giỏ trước khi xuất.")
             return
+        if len(self._draft_items_cache) > 150:
+            if messagebox.askyesno(
+                "Giỏ đang chứa kho thô quá lớn",
+                f"Giỏ hiện có {len(self._draft_items_cache)} mục thô — xuất thẳng sẽ tạo file Word quá nặng và lẫn rác.\n\n"
+                "Mở 'Tự tổng hợp Đề Chuẩn' để thuật toán tự lọc rác và dựng 1 bộ đề 28–50 câu sạch đẹp trước khi xuất?",
+            ):
+                self._on_open_exam_builder_dialog()
+                return
         meta = self._save_draft_branding()
         items = [dict(r) for r in self._draft_items_cache]
         slug = safe_windows_slug(str(meta.get("title") or "tai_lieu"))
